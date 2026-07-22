@@ -33,7 +33,7 @@ _llm = None
 def llm():
     global _llm
     if _llm is None:
-        _llm = ChatBedrockConverse(model=MODEL_ID, region_name="us-east-1", temperature=0, max_tokens=2000)
+        _llm = ChatBedrockConverse(model=MODEL_ID, region_name="us-east-1", temperature=0, max_tokens=4000)
     return _llm
 
 
@@ -196,6 +196,9 @@ JSON 만 출력하세요:
 - 생성 코드의 국소 수정으로 해결되면 fix_type=code_patch (old 는 코드에 실제 존재하는 문자열)
 - 실 인프라 정보가 없어 사람만 아는 값이면 fix_type=human
 - Airflow 로 표현 불가한 근본 제약이면 fix_type=give_up
+- ModuleNotFoundError (airflow.providers.* 등 패키지 미설치)는 검증/실행 **환경** 문제다.
+  코드 패치로 우회하지 말고 fix_type=give_up 으로 하고, cause 에 "환경에 XXX 패키지 설치 필요
+  (pip install ...)" 를 명시하라. 이것이 레포트의 해결 가이드가 된다.
 """
 
 
@@ -211,8 +214,19 @@ def node_diagnose(state: PortState, config) -> dict:
         out = llm().invoke(prompt).content
         if isinstance(out, list):
             out = "".join(c.get("text", "") for c in out if isinstance(c, dict))
+        diag = None
         m = re.search(r"\{.*\}", out, re.S)
-        diag = json.loads(m.group(0)) if m else {"cause": out[:300], "fix_type": "give_up"}
+        if m:
+            try:
+                diag = json.loads(m.group(0))
+            except json.JSONDecodeError:
+                # 응답이 잘렸을 때: cause 필드만이라도 건져서 레포트에 남긴다
+                cm = re.search(r'"cause"\s*:\s*"((?:[^"\\]|\\.)*)"', out)
+                diag = {"cause": (cm.group(1) if cm else out[:400]),
+                        "fix_type": "give_up",
+                        "_note": "진단 JSON 파싱 실패 — cause 만 복구"}
+        if diag is None:
+            diag = {"cause": out[:400], "fix_type": "give_up"}
     except Exception as e:
         diag = {"cause": f"진단 LLM 호출 실패: {e}", "fix_type": "give_up"}
     return {"stage": "diagnose", "diagnosis": diag,
