@@ -65,19 +65,47 @@ def _hist(state: PortState, event: str, detail: Any = "") -> dict:
                          "detail": str(detail)[:1500]}]}
 
 
+def _prog(config, percent: float, label: str):
+    """세션에 진행률 보고 (UI 프로그레스 바). percent=-1 은 indeterminate. 콜백 없으면 무시."""
+    cb = config["configurable"].get("progress")
+    if cb:
+        try:
+            cb(-1 if percent == -1 else min(99, max(0, round(percent))), label)
+        except Exception:
+            pass
+
+
+# 단계별 진행률 구간: (시작%, 끝%) — do_deploy 여부에 따라 스케일이 다름
+STAGE_SPAN = {
+    True:  {"generate": (0, 8), "local_validate": (8, 20), "deploy": (20, 55),
+            "run_verify": (55, 95), "diagnose": (None, None), "repair": (None, None)},
+    False: {"generate": (0, 35), "local_validate": (35, 90)},
+}
+
+
+def _span(state: PortState, stage: str) -> tuple:
+    return STAGE_SPAN[bool(state.get("do_deploy"))].get(stage) or (0, 0)
+
+
 # ---------- nodes ----------
 
 def node_generate(state: PortState, config) -> dict:
+    a, b = _span(state, "generate")
+    _prog(config, a, "DAG 코드 생성 중")
     jobs = config["configurable"]["jobs"]
     job = jobs[state["job_name"]]
     g = generate_dag(job, state["answers"], state.get("prefix", ""))
+    _prog(config, b, "DAG 코드 생성 완료")
     return {"stage": "generate", "dag_id": g["dag_id"], "code": g["code"],
             "decisions": g["decisions"], "attempt": state.get("attempt", 0) + 1,
             **_hist(state, "generate", f"dag_id={g['dag_id']} attempt={state.get('attempt', 0)+1}")}
 
 
 def node_local_validate(state: PortState, config) -> dict:
+    a, b = _span(state, "local_validate")
+    _prog(config, a, "로컬 Airflow 파싱 검증 중")
     v = validate_dag_code(state["code"], f"{state['dag_id']}.py")
+    _prog(config, b, "로컬 검증 완료")
     if v["ok"]:
         return {"stage": "local_validate", "error": "",
                 **_hist(state, "local_validate", "ok")}
@@ -88,23 +116,44 @@ def node_local_validate(state: PortState, config) -> dict:
 
 def node_deploy(state: PortState, config) -> dict:
     import mwaa_client as mc
+    a, b = _span(state, "deploy")
+    _prog(config, a, "MWAA 환경 확인 중")
     env = mc.env_status()
     if env["status"] != "AVAILABLE":
         return {"stage": "deploy", "error": f"deploy: MWAA {env['status']}",
                 **_hist(state, "deploy_fail", f"MWAA {env['status']}")}
+    _prog(config, a + 3, "S3 업로드 중")
     mc.upload_dag(state["dag_id"], state["code"])
-    reg = mc.wait_dag_registered(state["dag_id"], timeout_sec=420)
+    reg_timeout = 420
+    reg = mc.wait_dag_registered(
+        state["dag_id"], timeout_sec=reg_timeout,
+        on_tick=lambda el: _prog(config, a + 5 + (b - a - 5) * el / reg_timeout,
+                                 f"MWAA DAG 등록 대기 중 ({int(el)}초 경과)"))
     if not reg.get("registered"):
         return {"stage": "deploy", "error": f"register: {reg.get('import_error', '')[:1200]}",
                 **_hist(state, "register_fail", reg.get("import_error", ""))}
+    _prog(config, b, "MWAA 등록 완료")
     return {"stage": "deploy", "error": "", **_hist(state, "deploy", "registered")}
 
 
 def node_run_verify(state: PortState, config) -> dict:
     import mwaa_client as mc
+    a, b = _span(state, "run_verify")
+    _prog(config, a, "DAG 트리거 중")
     mc.unpause(state["dag_id"])
     rid = mc.trigger(state["dag_id"])
-    rr = mc.wait_run(state["dag_id"], rid, timeout_sec=1200)
+
+    def tick(run_state, elapsed, done, total):
+        if total:
+            # 태스크 완료 비율 기반 + 하한으로 경과시간 반영
+            frac = max(done / total, min(elapsed / 1200, 0.9))
+            _prog(config, a + (b - a) * frac,
+                  f"실행 중 ({run_state}) — 태스크 {done}/{total} 완료")
+        else:
+            _prog(config, a + (b - a) * min(elapsed / 1200, 0.9),
+                  f"실행 대기 중 ({run_state})")
+
+    rr = mc.wait_run(state["dag_id"], rid, timeout_sec=1200, on_tick=tick)
     if rr["state"] == "success":
         return {"stage": "run_verify", "error": "", "final_report": {"run": rr},
                 **_hist(state, "run_verify", "success")}
@@ -151,6 +200,7 @@ JSON 만 출력하세요:
 
 
 def node_diagnose(state: PortState, config) -> dict:
+    _prog(config, -1, f"실패 진단 중 (LLM 로그 분석, 시도 {state.get('attempt',1)}/{MAX_ATTEMPTS})")
     logs = (state.get("diagnosis") or {}).get("_logs", {})
     logs_txt = "\n\n".join(f"### {k}\n{v[-2500:]}" for k, v in logs.items()) or "(없음)"
     prompt = DIAGNOSE_PROMPT.format(
@@ -170,6 +220,7 @@ def node_diagnose(state: PortState, config) -> dict:
 
 
 def node_repair(state: PortState, config) -> dict:
+    _prog(config, -1, "자동 수리 적용 중")
     diag = state.get("diagnosis", {})
     ft = diag.get("fix_type")
     if ft == "answers":
@@ -200,10 +251,12 @@ def node_ask_human(state: PortState, config) -> dict:
 
 
 def node_success(state: PortState, config) -> dict:
+    _prog(config, 99, "완료 처리 중")
     return {"outcome": "success", "stage": "done", **_hist(state, "success")}
 
 
 def node_failure(state: PortState, config) -> dict:
+    _prog(config, 99, "실패 레포트 작성 중")
     return {"outcome": "failure", "stage": "done", **_hist(state, "failure", state.get("error", ""))}
 
 

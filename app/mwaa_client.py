@@ -45,11 +45,17 @@ def _rest(path: str, method: str = "GET", body: dict | None = None, query: dict 
     return r.get("RestApiResponse", {})
 
 
-def wait_dag_registered(dag_id: str, timeout_sec: int = 300) -> dict:
-    """S3 업로드 후 MWAA 가 DAG 를 인식할 때까지 대기."""
-    deadline = time.time() + timeout_sec
+def wait_dag_registered(dag_id: str, timeout_sec: int = 300, on_tick=None) -> dict:
+    """S3 업로드 후 MWAA 가 DAG 를 인식할 때까지 대기. on_tick(elapsed_sec) 진행률 콜백."""
+    start = time.time()
+    deadline = start + timeout_sec
     last = {}
     while time.time() < deadline:
+        if on_tick:
+            try:
+                on_tick(time.time() - start)
+            except Exception:
+                pass
         try:
             last = _rest(f"/dags/{dag_id}")
             if last.get("dag_id") == dag_id:
@@ -108,10 +114,19 @@ def task_log(dag_id: str, run_id: str, task_id: str, attempt: int = 1, tail: int
         return f"(로그 조회 실패: {e})"
 
 
-def wait_run(dag_id: str, run_id: str, timeout_sec: int = 900) -> dict:
-    deadline = time.time() + timeout_sec
-    while time.time() < deadline:
+def wait_run(dag_id: str, run_id: str, timeout_sec: int = 900, on_tick=None) -> dict:
+    """실행 완료 대기. on_tick(state, elapsed, done_tasks, total_tasks) 진행률 콜백."""
+    start = time.time()
+    while time.time() - start < timeout_sec:
         st = run_status(dag_id, run_id)
+        if on_tick:
+            try:
+                tasks = task_states(dag_id, run_id)
+                done = sum(1 for t in tasks
+                           if t["state"] in ("success", "failed", "skipped", "upstream_failed"))
+                on_tick(st.get("state"), time.time() - start, done, len(tasks))
+            except Exception:
+                pass
         if st.get("state") in ("success", "failed"):
             return {**st, "tasks": task_states(dag_id, run_id)}
         time.sleep(20)

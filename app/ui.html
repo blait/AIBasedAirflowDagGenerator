@@ -39,6 +39,15 @@
   details.map summary { cursor: pointer; font-size: 12.5px; color: #2b6cb0; }
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
   @media (max-width: 1000px) { .grid2 { grid-template-columns: 1fr; } }
+  /* progress bar */
+  .pbar { background: #e2e8f0; border-radius: 6px; height: 18px; overflow: hidden; position: relative; margin: 8px 0 4px; }
+  .pbar .fill { background: linear-gradient(90deg, #2b6cb0, #4299e1); height: 100%; transition: width .6s ease; border-radius: 6px; }
+  .pbar .fill.indet { width: 30% !important; animation: slide 1.4s infinite ease-in-out; }
+  .pbar .fill.done { background: #15803d; }
+  .pbar .fill.err { background: #b91c1c; }
+  .pbar .pct { position: absolute; inset: 0; text-align: center; font-size: 11.5px; line-height: 18px; color: #16324f; font-weight: 600; }
+  @keyframes slide { 0% { margin-left: -30%; } 100% { margin-left: 100%; } }
+  .plabel { font-size: 12.5px; color: #475569; }
 </style>
 </head>
 <body>
@@ -85,6 +94,10 @@ async function pageRuns() {
       <div class="drop" id="drop">여기로 파일을 끌어다 놓거나 클릭해서 선택
         <input type="file" id="file" accept=".xlsx,.xlsm" style="display:none">
       </div>
+      <div id="upBar" style="display:none">
+        <div class="pbar"><div class="fill" id="upFill" style="width:0%"></div><div class="pct" id="upPct"></div></div>
+        <div class="plabel" id="upLabel"></div>
+      </div>
       <div id="upMsg" class="status-line"></div>
     </div>
     <div class="card">
@@ -109,15 +122,38 @@ async function pageRuns() {
     </tr>`).join('') || '<tr><td colspan="5">업로드된 run 이 없습니다</td></tr>';
 }
 
-async function upload(f) {
+function upload(f) {
   const msg = document.getElementById('upMsg');
-  msg.textContent = '업로드 중…';
+  const bar = document.getElementById('upBar');
+  const fill = document.getElementById('upFill'), pct = document.getElementById('upPct'), lab = document.getElementById('upLabel');
+  bar.style.display = ''; msg.textContent = '';
+  fill.className = 'fill'; fill.style.width = '0%';
   const fd = new FormData(); fd.append('file', f);
-  try {
-    const r = await j('/api/runs', { method: 'POST', body: fd });
-    msg.innerHTML = `<span class="ok">✅ run ${r.run_id} 생성 (job ${r.jobs}개)</span>`;
-    nav('run', { runId: r.run_id });
-  } catch (e) { msg.innerHTML = `<span class="fail">❌ ${esc(e.message)}</span>`; }
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', '/api/runs');
+  xhr.upload.onprogress = e => {
+    if (e.lengthComputable) {
+      // 업로드 전송 0~70%, 서버 파싱 대기 70~99%
+      const p = Math.round(e.loaded / e.total * 70);
+      fill.style.width = p + '%'; pct.textContent = p + '%';
+      lab.textContent = p < 70 ? `파일 전송 중 (${Math.round(e.loaded/1024)}KB / ${Math.round(e.total/1024)}KB)` : '서버에서 엑셀 파싱 중…';
+      if (p >= 70) { fill.classList.add('indet'); pct.textContent = ''; }
+    }
+  };
+  xhr.onload = () => {
+    fill.classList.remove('indet');
+    if (xhr.status === 200) {
+      const r = JSON.parse(xhr.responseText);
+      fill.style.width = '100%'; fill.classList.add('done'); pct.textContent = '100%'; lab.textContent = '완료';
+      msg.innerHTML = `<span class="ok">✅ run ${r.run_id} 생성 (job ${r.jobs}개)</span>`;
+      setTimeout(() => nav('run', { runId: r.run_id }), 600);
+    } else {
+      fill.classList.add('err'); lab.textContent = '실패';
+      msg.innerHTML = `<span class="fail">❌ ${esc(xhr.responseText)}</span>`;
+    }
+  };
+  xhr.onerror = () => { fill.classList.remove('indet'); fill.classList.add('err'); lab.textContent = '네트워크 오류'; };
+  xhr.send(fd);
 }
 
 /* ---------- 페이지: run 상세 (job 목록) ---------- */
@@ -188,6 +224,8 @@ async function pageJob(runId, jobNameEnc) {
           <button class="green" onclick="agentRun('verify')">🚀 배포 + 실행 검증</button>
           <div class="hint" style="margin-top:6px">세 버튼 모두 동일한 포팅 에이전트 그래프를 실행합니다 — 미리보기는 로컬 검증까지, 배포는 S3/MWAA 등록까지, 실행 검증은 끝까지. 실패 시 자동 진단·수리(최대 3회) 또는 추가 질문 후 재개합니다.</div>
           <div id="agentBox" style="display:none">
+            <div class="pbar"><div class="fill" id="agentFill" style="width:0%"></div><div class="pct" id="agentPct"></div></div>
+            <div class="plabel" id="agentPLabel"></div>
             <div id="agentStage" class="status-line"></div>
             <div id="agentQ" style="display:none" class="warn">
               <b>🙋 에이전트 질문</b>
@@ -245,13 +283,25 @@ async function agentRun(mode) {
   agentSession = r.session_id;
   document.getElementById('agentBox').style.display = '';
   if (agentTimer) clearInterval(agentTimer);
-  agentTimer = setInterval(agentPoll, 3000);
+  agentTimer = setInterval(agentPoll, 1500);
   agentPoll();
+}
+
+function setBar(fillEl, pctEl, labelEl, progress, label, status, outcome) {
+  const indet = progress === -1 || progress == null;
+  fillEl.classList.toggle('indet', indet && status === 'running' || status === 'waiting_human');
+  if (!indet) fillEl.style.width = progress + '%';
+  fillEl.classList.toggle('done', status === 'done' && outcome === 'success');
+  fillEl.classList.toggle('err', status === 'error' || (status === 'done' && outcome === 'failure'));
+  pctEl.textContent = indet ? '' : progress + '%';
+  labelEl.textContent = label || '';
 }
 
 async function agentPoll() {
   if (!agentSession) return;
   const s = await j('/api/agent/' + agentSession);
+  setBar(document.getElementById('agentFill'), document.getElementById('agentPct'),
+         document.getElementById('agentPLabel'), s.progress, s.progress_label, s.status, s.outcome);
   const stEl = document.getElementById('agentStage');
   const badge = s.status === 'running' ? '⏳' : s.status === 'waiting_human' ? '🙋' : s.outcome === 'success' ? '✅' : '❌';
   stEl.innerHTML = `${badge} <b>${s.status}</b> · 시도 ${s.attempt||0}/3 · 단계: ${s.stage||''}`
@@ -286,7 +336,7 @@ async function agentResume() {
   catch { return alert('JSON 형식이 잘못되었습니다'); }
   await j(`/api/agent/${agentSession}/resume`, { method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({ answers: v }) });
-  agentTimer = setInterval(agentPoll, 3000);
+  agentTimer = setInterval(agentPoll, 1500);
 }
 
 loadEnv(); setInterval(loadEnv, 60000); render();

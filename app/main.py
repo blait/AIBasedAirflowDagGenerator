@@ -204,7 +204,10 @@ def _agent_worker(session_id: str, run_id: str, init: dict | None, resume_value:
     from langgraph.types import Command
     import porting_agent as pa
     try:
-        cfg = {"configurable": {"thread_id": session_id, "jobs": _jobs_of(run_id)}}
+        def on_progress(percent, label):
+            sess.update(progress=percent, progress_label=label)
+        cfg = {"configurable": {"thread_id": session_id, "jobs": _jobs_of(run_id),
+                                "progress": on_progress}}
         stream_input = Command(resume=resume_value) if resume_value is not None else init
         for ev in pa.GRAPH.stream(stream_input, cfg, stream_mode="values"):
             sess.update(stage=ev.get("stage", sess.get("stage")),
@@ -219,7 +222,8 @@ def _agent_worker(session_id: str, run_id: str, init: dict | None, resume_value:
         snap = pa.GRAPH.get_state(cfg)
         if snap.next and any(t.interrupts for t in snap.tasks):
             iv = next(i.value for t in snap.tasks for i in t.interrupts)
-            sess.update(status="waiting_human", question=iv)
+            sess.update(status="waiting_human", question=iv,
+                        progress=-1, progress_label="사람 답변 대기 중")
             return
         # 종료 → 생성 코드 보관 + 레포트 (미리보기(preview)는 레포트 생략)
         outcome = last_state.get("outcome") or "failure"
@@ -229,7 +233,7 @@ def _agent_worker(session_id: str, run_id: str, init: dict | None, resume_value:
             gen_dir.mkdir(exist_ok=True)
             (gen_dir / f"{last_state['dag_id']}.py").write_text(last_state["code"], encoding="utf-8")
         if not last_state.get("do_deploy"):
-            sess.update(status="done", outcome=outcome, report=None)
+            sess.update(status="done", outcome=outcome, report=None, progress=100, progress_label="완료")
             return
         payload = {
             "stage": "agent_loop", "run_id": run_id,
@@ -245,7 +249,7 @@ def _agent_worker(session_id: str, run_id: str, init: dict | None, resume_value:
         else:
             payload["run"] = (last_state.get("final_report") or {}).get("run")
         rep = reporter.write_report(outcome, job_name, last_state.get("dag_id", "?"), payload)
-        sess.update(status="done", outcome=outcome, report=rep["file"])
+        sess.update(status="done", outcome=outcome, report=rep["file"], progress=100, progress_label="완료")
     except Exception as e:
         import traceback as tb
         sess.update(status="error", error=str(e)[:800], trace=tb.format_exc()[-1000:])
@@ -260,7 +264,8 @@ def agent_start(run_id: str, req: AgentReq):
     AGENT_SESSIONS[session_id] = {"status": "running", "run_id": run_id, "job_name": req.job_name,
                                   "stage": "start", "attempt": 0, "history": [], "question": None,
                                   "outcome": "", "report": None, "dag_id": None,
-                                  "code": None, "decisions": [], "preview": not req.do_deploy}
+                                  "code": None, "decisions": [], "preview": not req.do_deploy,
+                                  "progress": 0, "progress_label": "대기 중"}
     init = {"run_id": run_id, "job_name": req.job_name, "answers": req.answers,
             "prefix": meta.get("prefix", ""), "do_deploy": req.do_deploy,
             "trigger_run": req.trigger_run, "attempt": 0, "history": []}
