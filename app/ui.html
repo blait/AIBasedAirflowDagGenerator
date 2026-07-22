@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>JOBPASS → MWAA 포팅 에이전트</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "Apple SD Gothic Neo", sans-serif; margin: 0; background: #f4f6f8; color: #1a2733; }
+  header { background: #16324f; color: #fff; padding: 12px 24px; display: flex; justify-content: space-between; align-items: center; position: sticky; top: 0; z-index: 10; }
+  header h1 { font-size: 17px; margin: 0; cursor: pointer; }
+  #envBox { display: flex; align-items: center; gap: 10px; font-size: 13px; }
+  .mwaa-link { background: #2b6cb0; color: #fff; text-decoration: none; padding: 6px 12px; border-radius: 6px; font-size: 12.5px; border: 0; cursor: pointer; }
+  .mwaa-link:hover { background: #3b82c4; }
+  main { padding: 16px 24px; max-width: 1400px; margin: 0 auto; }
+  .card { background: #fff; border-radius: 10px; box-shadow: 0 1px 3px rgba(0,0,0,.08); padding: 16px; margin-bottom: 16px; }
+  h2 { font-size: 15px; margin: 0 0 10px; }
+  .hint { font-weight: 400; color: #64748b; font-size: 12px; }
+  button { background: #2b6cb0; color: #fff; border: 0; border-radius: 7px; padding: 9px 16px; font-size: 13.5px; cursor: pointer; margin-right: 8px; }
+  button.gray { background: #64748b; } button.green { background: #15803d; }
+  button:disabled { opacity: .5; cursor: default; }
+  pre { background: #0f172a; color: #d7e3f4; padding: 12px; border-radius: 8px; font-size: 12px; overflow: auto; max-height: 460px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 7px 9px; border-bottom: 1px solid #e2e8ee; vertical-align: top; }
+  tr.clickable { cursor: pointer; } tr.clickable:hover { background: #f1f5f9; }
+  .ok { color: #15803d; font-weight: 600; } .fail { color: #b91c1c; font-weight: 600; } .na { color: #94a3b8; }
+  .badge { display: inline-block; background: #e2e8f0; border-radius: 4px; padding: 1px 6px; font-size: 11px; margin: 1px 3px 1px 0; }
+  .warn { background: #fff7e6; border-left: 3px solid #f0a020; padding: 8px 10px; font-size: 12.5px; margin: 6px 0; border-radius: 4px; white-space: pre-wrap; }
+  .block { background: #ffecec; border-left: 3px solid #d33; }
+  .q { margin: 10px 0; }
+  .q label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 4px; }
+  .q input[type=text], .q select { width: 100%; padding: 7px 9px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; }
+  .crumb { font-size: 13px; margin-bottom: 12px; color: #475569; }
+  .crumb a { color: #2b6cb0; cursor: pointer; text-decoration: none; }
+  .status-line { font-size: 13px; padding: 6px 0; }
+  .drop { border: 2px dashed #94a3b8; border-radius: 10px; padding: 26px; text-align: center; color: #64748b; font-size: 13.5px; cursor: pointer; }
+  .drop.drag { border-color: #2b6cb0; background: #ebf4ff; }
+  .src-kv { font-size: 11.5px; color: #475569; }
+  .src-kv b { color: #16324f; }
+  details.map summary { cursor: pointer; font-size: 12.5px; color: #2b6cb0; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 1000px) { .grid2 { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1 onclick="nav('runs')">JOBPASS → MWAA 포팅 에이전트</h1>
+  <div id="envBox">
+    <span id="envStatus">MWAA: 확인 중…</span>
+    <button class="mwaa-link" onclick="openMwaa()">🔗 MWAA Airflow UI 열기</button>
+  </div>
+</header>
+<main id="view"></main>
+<script>
+const V = document.getElementById('view');
+async function j(url, opt) { const r = await fetch(url, opt); if (!r.ok) throw new Error(await r.text()); return r.json(); }
+function esc(s) { return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+/* ---------- MWAA env + login link (항상 상단) ---------- */
+async function loadEnv() {
+  try { const e = await j('/api/env');
+    document.getElementById('envStatus').innerHTML =
+      `MWAA: <b>${e.status}</b>` + (e.version ? ` · Airflow ${e.version}` : '');
+  } catch { document.getElementById('envStatus').textContent = 'MWAA: 조회 실패'; }
+}
+async function openMwaa() {
+  try { const r = await j('/api/mwaa-login'); window.open(r.url, '_blank'); }
+  catch (e) { alert('MWAA 로그인 링크 생성 실패\n' + e.message); }
+}
+
+/* ---------- 라우팅 ---------- */
+let route = { page: 'runs' };
+function nav(page, params = {}) { route = { page, ...params }; render(); }
+
+async function render() {
+  if (route.page === 'runs') return pageRuns();
+  if (route.page === 'run') return pageRun(route.runId);
+  if (route.page === 'job') return pageJob(route.runId, route.jobName);
+}
+
+/* ---------- 페이지: 업로드(run) 목록 ---------- */
+async function pageRuns() {
+  V.innerHTML = `
+    <div class="card">
+      <h2>엑셀 업로드 <span class="hint">— JOBPASS 백업 .xlsx 를 올리면 새 run 이 생성됩니다</span></h2>
+      <div class="drop" id="drop">여기로 파일을 끌어다 놓거나 클릭해서 선택
+        <input type="file" id="file" accept=".xlsx,.xlsm" style="display:none">
+      </div>
+      <div id="upMsg" class="status-line"></div>
+    </div>
+    <div class="card">
+      <h2>업로드별 Run 목록 <span class="hint">— 클릭하면 해당 run 의 job 목록으로 이동</span></h2>
+      <table><thead><tr><th>Run ID</th><th>라벨</th><th>업로드 시각</th><th>Job 수</th><th>포팅 현황</th></tr></thead>
+      <tbody id="runRows"><tr><td colspan="5">불러오는 중…</td></tr></tbody></table>
+    </div>`;
+  const drop = document.getElementById('drop'), fi = document.getElementById('file');
+  drop.onclick = () => fi.click();
+  drop.ondragover = e => { e.preventDefault(); drop.classList.add('drag'); };
+  drop.ondragleave = () => drop.classList.remove('drag');
+  drop.ondrop = e => { e.preventDefault(); drop.classList.remove('drag'); if (e.dataTransfer.files[0]) upload(e.dataTransfer.files[0]); };
+  fi.onchange = () => fi.files[0] && upload(fi.files[0]);
+
+  const runs = await j('/api/runs');
+  document.getElementById('runRows').innerHTML = runs.map(r => `
+    <tr class="clickable" onclick="nav('run',{runId:'${r.run_id}'})">
+      <td><b>${r.run_id}</b></td><td>${esc(r.label)}</td><td>${r.created_at}</td><td>${r.jobs}</td>
+      <td>${r.ported_success ? `<span class="ok">✅ ${r.ported_success}</span>` : ''}
+          ${r.ported_failure ? `<span class="fail">❌ ${r.ported_failure}</span>` : ''}
+          ${!r.ported_success && !r.ported_failure ? '<span class="na">— 미포팅</span>' : ''}</td>
+    </tr>`).join('') || '<tr><td colspan="5">업로드된 run 이 없습니다</td></tr>';
+}
+
+async function upload(f) {
+  const msg = document.getElementById('upMsg');
+  msg.textContent = '업로드 중…';
+  const fd = new FormData(); fd.append('file', f);
+  try {
+    const r = await j('/api/runs', { method: 'POST', body: fd });
+    msg.innerHTML = `<span class="ok">✅ run ${r.run_id} 생성 (job ${r.jobs}개)</span>`;
+    nav('run', { runId: r.run_id });
+  } catch (e) { msg.innerHTML = `<span class="fail">❌ ${esc(e.message)}</span>`; }
+}
+
+/* ---------- 페이지: run 상세 (job 목록) ---------- */
+async function pageRun(runId) {
+  V.innerHTML = `<div class="crumb"><a onclick="nav('runs')">← Run 목록</a></div><div class="card"><h2>불러오는 중…</h2></div>`;
+  const d = await j(`/api/runs/${runId}/jobs`);
+  const reps = await j(`/api/reports?run_id=${runId}`);
+  V.innerHTML = `
+    <div class="crumb"><a onclick="nav('runs')">← Run 목록</a> / <b>${runId}</b> (${esc(d.meta.label)})</div>
+    <div class="card">
+      <h2>Job 목록 — ${d.jobs.length}개 <span class="hint">클릭하면 분석/변환/배포 페이지로 이동</span></h2>
+      <table><thead><tr><th>Job</th><th>태스크</th><th>유형</th><th>DAG ID</th><th>포팅 상태</th></tr></thead><tbody>
+      ${d.jobs.map(x => `
+        <tr class="clickable" onclick="nav('job',{runId:'${runId}',jobName:'${encodeURIComponent(x.name)}'})">
+          <td><b>${esc(x.name)}</b><div class="hint">${esc(x.path)}</div></td>
+          <td>${x.tasks}</td>
+          <td>${x.types.map(t=>`<span class="badge">${t}</span>`).join('')}</td>
+          <td style="font-size:11.5px">${x.dag_id}</td>
+          <td>${x.port_status==='success' ? `<span class="ok">✅ 완료</span><div class="hint">${x.port_time}</div>`
+               : x.port_status==='failure' ? `<span class="fail">❌ 실패</span><div class="hint">${x.port_time}</div>`
+               : '<span class="na">— 미포팅</span>'}</td>
+        </tr>`).join('')}
+      </tbody></table>
+    </div>
+    <div class="card">
+      <h2>이 Run 의 레포트</h2>
+      <table><thead><tr><th>시각</th><th>결과</th><th>Job</th><th>DAG</th></tr></thead><tbody>
+      ${reps.map(r => `<tr class="clickable" onclick="showReport('${r.file}')">
+        <td>${r.created_at||''}</td><td class="${r.kind==='success'?'ok':'fail'}">${r.kind}</td>
+        <td>${esc(r.job_name||'')}</td><td style="font-size:11.5px">${r.dag_id||''}</td></tr>`).join('') || '<tr><td colspan="4">레포트 없음</td></tr>'}
+      </tbody></table>
+      <pre id="repDetail" style="display:none"></pre>
+    </div>`;
+}
+
+async function showReport(f) {
+  const d = await j('/api/reports/' + f);
+  const el = document.getElementById('repDetail');
+  el.style.display = '';
+  el.textContent = (d.summary ? '📝 ' + d.summary + '\n\n' : '') + JSON.stringify(d, null, 1);
+}
+
+/* ---------- 페이지: job 상세 (분석/질문/변환매핑/배포) ---------- */
+async function pageJob(runId, jobNameEnc) {
+  const jobName = decodeURIComponent(jobNameEnc);
+  V.innerHTML = `<div class="crumb"><a onclick="nav('runs')">← Run 목록</a> / <a onclick="nav('run',{runId:'${runId}'})">${runId}</a> / 분석 중…</div>`;
+  const [a, m] = await Promise.all([
+    j(`/api/runs/${runId}/jobs/${jobNameEnc}/analysis`),
+    j(`/api/runs/${runId}/jobs/${jobNameEnc}/mapping`),
+  ]);
+  window._cur = { runId, jobName, analysis: a };
+  V.innerHTML = `
+    <div class="crumb"><a onclick="nav('runs')">← Run 목록</a> / <a onclick="nav('run',{runId:'${runId}'})">${runId}</a> / <b>${esc(jobName)}</b></div>
+    <div class="grid2">
+      <div>
+        <div class="card">
+          <h2>에이전트 질문 <span class="hint">— 부족한 값을 채워주세요 (기본값 그대로면 simulate 검증)</span></h2>
+          ${a.blockers.map(b=>`<div class="warn block">⛔ ${esc(b)}</div>`).join('')}
+          ${a.warnings.map(x=>`<div class="warn">⚠️ ${esc(x)}</div>`).join('')}
+          <div id="questions">${a.questions.map(q => q.type==='choice'
+            ? `<div class="q"><label>${q.key} <span class="hint">— ${esc(q.question)}</span></label>
+               <select id="q_${q.key}">${q.choices.map(c=>`<option ${c===q.default?'selected':''}>${c}</option>`).join('')}</select></div>`
+            : `<div class="q"><label>${q.key} <span class="hint">— ${esc(q.question)}</span></label>
+               <input type="text" id="q_${q.key}" value="${esc(q.default||'')}"></div>`).join('')}
+          </div>
+          <button onclick="agentRun('preview')">DAG 생성 & 검증 (미리보기)</button>
+          <button class="green" onclick="agentRun('deploy')">🚀 S3 배포</button>
+          <button class="green" onclick="agentRun('verify')">🚀 배포 + 실행 검증</button>
+          <div class="hint" style="margin-top:6px">세 버튼 모두 동일한 포팅 에이전트 그래프를 실행합니다 — 미리보기는 로컬 검증까지, 배포는 S3/MWAA 등록까지, 실행 검증은 끝까지. 실패 시 자동 진단·수리(최대 3회) 또는 추가 질문 후 재개합니다.</div>
+          <div id="agentBox" style="display:none">
+            <div id="agentStage" class="status-line"></div>
+            <div id="agentQ" style="display:none" class="warn">
+              <b>🙋 에이전트 질문</b>
+              <div id="agentQText" style="margin:6px 0"></div>
+              <textarea id="agentQAns" rows="3" style="width:100%;font-size:12.5px"
+                placeholder='JSON 으로 answers 에 병합할 값 입력 예: {"db_conn_map": "PNUPB1=db_pnupb1"}'></textarea>
+              <button onclick="agentResume()" style="margin-top:6px">답변 제출 & 재개</button>
+            </div>
+            <details open><summary style="cursor:pointer;font-size:13px">에이전트 이력</summary>
+              <table style="margin-top:6px"><tbody id="agentHist"></tbody></table></details>
+          </div>
+        </div>
+        <div class="card" id="genCard" style="display:none">
+          <h2>생성 결과</h2>
+          <div id="valResult" class="status-line"></div>
+          <details open><summary style="cursor:pointer">변환 결정 사항</summary><ul id="decisions" style="font-size:12.5px"></ul></details>
+          <details><summary style="cursor:pointer">DAG 코드 전체</summary><pre id="dagCode"></pre></details>
+        </div>
+      </div>
+      <div>
+        <div class="card">
+          <h2>엑셀 → DAG 변환 매핑 <span class="hint">— DAG: ${m.dag_id} · 스케줄: ${m.schedule.cron || '수동 트리거'}</span></h2>
+          <table><thead><tr><th>엑셀 태스크 (유형)</th><th>→ Airflow 태스크</th></tr></thead><tbody>
+          ${m.tasks.map(t => `<tr>
+            <td><b>${esc(t.task_name)}</b> <span class="badge">${t.task_type}</span>
+              <details class="map"><summary>원본 필드</summary>
+                <div class="src-kv">${Object.entries(t.source_fields).slice(0,14).map(([k,v]) =>
+                  `<div><b>${k}</b>: ${esc(String(v).slice(0,160))}</div>`).join('')}</div>
+              </details></td>
+            <td><code style="font-size:11.5px">${t.task_id||''}</code>
+              <div class="hint">${esc(t.mapping||'')}</div>
+              ${t.relations.length ? `<div class="hint">→ ${t.relations.map(r=>`${esc(r.target)}<span class="badge">${r.condition}</span>`).join(' ')}</div>` : ''}
+              ${t.issues.map(i=>`<div class="fail" style="font-size:11.5px">${esc(i)}</div>`).join('')}</td>
+          </tr>`).join('')}
+          </tbody></table>
+        </div>
+      </div>
+    </div>`;
+}
+
+function answers() {
+  const a = {};
+  for (const q of window._cur.analysis.questions) a[q.key] = document.getElementById('q_' + q.key).value;
+  return a;
+}
+
+/* ---------- LangGraph 포팅 에이전트 (미리보기/배포 전부 이 경로) ---------- */
+let agentSession = null, agentTimer = null;
+
+async function agentRun(mode) {
+  const { runId, jobName } = window._cur;
+  const r = await j(`/api/runs/${runId}/agent`, { method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ job_name: jobName, answers: answers(),
+      do_deploy: mode !== 'preview', trigger_run: mode === 'verify' }) });
+  agentSession = r.session_id;
+  document.getElementById('agentBox').style.display = '';
+  if (agentTimer) clearInterval(agentTimer);
+  agentTimer = setInterval(agentPoll, 3000);
+  agentPoll();
+}
+
+async function agentPoll() {
+  if (!agentSession) return;
+  const s = await j('/api/agent/' + agentSession);
+  const stEl = document.getElementById('agentStage');
+  const badge = s.status === 'running' ? '⏳' : s.status === 'waiting_human' ? '🙋' : s.outcome === 'success' ? '✅' : '❌';
+  stEl.innerHTML = `${badge} <b>${s.status}</b> · 시도 ${s.attempt||0}/3 · 단계: ${s.stage||''}`
+    + (s.dag_id ? ` · <code style="font-size:11px">${s.dag_id}</code>` : '')
+    + (s.report ? ` · 레포트: ${s.report}` : '') + (s.error ? ` · <span class="fail">${esc(s.error)}</span>` : '');
+  document.getElementById('agentHist').innerHTML = (s.history||[]).map(h =>
+    `<tr><td style="width:60px">#${h.attempt}</td><td style="width:130px"><b>${h.event}</b></td>
+     <td style="font-size:11.5px;word-break:break-all">${esc(typeof h.detail==='object'?JSON.stringify(h.detail):h.detail).slice(0,300)}</td></tr>`).join('');
+  const qBox = document.getElementById('agentQ');
+  if (s.status === 'waiting_human' && s.question) {
+    qBox.style.display = '';
+    document.getElementById('agentQText').innerHTML =
+      `<div>${esc(s.question.question||'')}</div><div class="hint">원인: ${esc(s.question.cause||'')}</div>`;
+  } else qBox.style.display = 'none';
+  if (s.status === 'done' || s.status === 'error') {
+    clearInterval(agentTimer);
+    // 그래프가 생성한 코드/변환 결정을 결과 카드에 표시 (미리보기·배포 공통)
+    if (s.code) {
+      document.getElementById('genCard').style.display = '';
+      document.getElementById('valResult').innerHTML = s.outcome === 'success'
+        ? `<span class="ok">✅ ${s.preview ? '로컬 검증 통과 (미리보기 — 배포 안 됨)' : '완료'}</span> — <b>${s.dag_id}</b>`
+        : `<span class="fail">❌ 실패</span> — 이력 참조`;
+      document.getElementById('decisions').innerHTML = (s.decisions||[]).map(d=>`<li>${esc(d)}</li>`).join('') || '<li>(없음)</li>';
+      document.getElementById('dagCode').textContent = s.code;
+    }
+  }
+}
+
+async function agentResume() {
+  let v;
+  try { v = JSON.parse(document.getElementById('agentQAns').value || '{}'); }
+  catch { return alert('JSON 형식이 잘못되었습니다'); }
+  await j(`/api/agent/${agentSession}/resume`, { method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ answers: v }) });
+  agentTimer = setInterval(agentPoll, 3000);
+}
+
+loadEnv(); setInterval(loadEnv, 60000); render();
+</script>
+</body>
+</html>

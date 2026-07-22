@@ -1,0 +1,276 @@
+"""LangGraph 기반 포팅 에이전트: 검증-진단-수리 루프 + human-in-the-loop.
+
+그래프:
+  generate → local_validate ─fail→ diagnose → repair ─→ generate (루프)
+                │ok                    │need_human
+                ▼                      ▼
+             deploy → run_verify   ask_human (interrupt: 사람 답변 대기)
+                │ok        │fail
+                ▼          └→ diagnose (MWAA 로그 분석) → repair → generate
+             success
+최대 MAX_ATTEMPTS 회 초과 시 → failure (전체 이력이 레포트 근거)
+"""
+from __future__ import annotations
+
+import json
+import re
+from typing import Annotated, Any, Literal, TypedDict
+
+from langchain_aws import ChatBedrockConverse
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, StateGraph
+from langgraph.types import Command, interrupt
+
+from dag_generator import generate_dag
+from validator import validate_dag_code
+
+MAX_ATTEMPTS = 3
+MODEL_ID = "global.anthropic.claude-sonnet-4-6"
+
+_llm = None
+
+
+def llm():
+    global _llm
+    if _llm is None:
+        _llm = ChatBedrockConverse(model=MODEL_ID, region_name="us-east-1", temperature=0, max_tokens=2000)
+    return _llm
+
+
+class PortState(TypedDict, total=False):
+    # 입력
+    run_id: str
+    job_name: str
+    answers: dict            # 사람이 채운 값 (repair 가 수정할 수 있음)
+    prefix: str
+    do_deploy: bool          # False 면 local_validate 까지만
+    trigger_run: bool
+    # 진행 상태
+    attempt: int
+    dag_id: str
+    code: str
+    decisions: list
+    stage: str               # 현재 단계 (UI 표시용)
+    history: Annotated[list, lambda a, b: a + b]  # 시도 이력 (append)
+    # 진단 결과
+    diagnosis: dict          # {cause, fix_type: answers|code|human|give_up, patch, question}
+    error: str
+    # 결과
+    outcome: Literal["success", "failure", ""]
+    final_report: dict
+
+
+def _hist(state: PortState, event: str, detail: Any = "") -> dict:
+    return {"history": [{"attempt": state.get("attempt", 1), "event": event,
+                         "detail": str(detail)[:1500]}]}
+
+
+# ---------- nodes ----------
+
+def node_generate(state: PortState, config) -> dict:
+    jobs = config["configurable"]["jobs"]
+    job = jobs[state["job_name"]]
+    g = generate_dag(job, state["answers"], state.get("prefix", ""))
+    return {"stage": "generate", "dag_id": g["dag_id"], "code": g["code"],
+            "decisions": g["decisions"], "attempt": state.get("attempt", 0) + 1,
+            **_hist(state, "generate", f"dag_id={g['dag_id']} attempt={state.get('attempt', 0)+1}")}
+
+
+def node_local_validate(state: PortState, config) -> dict:
+    v = validate_dag_code(state["code"], f"{state['dag_id']}.py")
+    if v["ok"]:
+        return {"stage": "local_validate", "error": "",
+                **_hist(state, "local_validate", "ok")}
+    err = json.dumps(v["import_errors"], ensure_ascii=False)[:1500]
+    return {"stage": "local_validate", "error": f"local_validation: {err}",
+            **_hist(state, "local_validate_fail", err)}
+
+
+def node_deploy(state: PortState, config) -> dict:
+    import mwaa_client as mc
+    env = mc.env_status()
+    if env["status"] != "AVAILABLE":
+        return {"stage": "deploy", "error": f"deploy: MWAA {env['status']}",
+                **_hist(state, "deploy_fail", f"MWAA {env['status']}")}
+    mc.upload_dag(state["dag_id"], state["code"])
+    reg = mc.wait_dag_registered(state["dag_id"], timeout_sec=420)
+    if not reg.get("registered"):
+        return {"stage": "deploy", "error": f"register: {reg.get('import_error', '')[:1200]}",
+                **_hist(state, "register_fail", reg.get("import_error", ""))}
+    return {"stage": "deploy", "error": "", **_hist(state, "deploy", "registered")}
+
+
+def node_run_verify(state: PortState, config) -> dict:
+    import mwaa_client as mc
+    mc.unpause(state["dag_id"])
+    rid = mc.trigger(state["dag_id"])
+    rr = mc.wait_run(state["dag_id"], rid, timeout_sec=1200)
+    if rr["state"] == "success":
+        return {"stage": "run_verify", "error": "", "final_report": {"run": rr},
+                **_hist(state, "run_verify", "success")}
+    failed = [t for t in rr.get("tasks", []) if t["state"] not in ("success", "skipped", None)]
+    # 실패 태스크 로그 수집 (진단용)
+    logs = {}
+    for t in failed[:3]:
+        logs[t["task_id"]] = mc.task_log(state["dag_id"], rid, t["task_id"], t.get("try") or 1)
+    return {"stage": "run_verify",
+            "error": f"run: state={rr['state']} failed={[t['task_id'] for t in failed][:5]}",
+            "diagnosis": {"_logs": logs},
+            **_hist(state, "run_fail", {"failed": [t["task_id"] for t in failed], "state": rr["state"]})}
+
+
+DIAGNOSE_PROMPT = """당신은 JOBPASS→Airflow(MWAA) 포팅 전문가입니다. 아래 실패를 진단하세요.
+
+## 실패 정보
+단계: {stage}
+오류: {error}
+
+## 현재 answers (사람이 채운 설정)
+{answers}
+
+## 생성된 DAG 코드 (일부)
+{code}
+
+## 실패 태스크 로그 (있으면)
+{logs}
+
+## 지시
+JSON 만 출력하세요:
+{{
+ "cause": "근본 원인 한두 문장 (한국어)",
+ "fix_type": "answers | code_patch | human | give_up",
+ "patch": {{...answers 에 병합할 키/값...}} 또는 {{"old": "찾을 코드", "new": "바꿀 코드"}},
+ "question": "fix_type=human 일 때 사람에게 물을 질문 (필요한 값 명시)",
+ "confidence": 0.0~1.0
+}}
+- answers 수정으로 해결되면 fix_type=answers (예: 잘못된 conn_id, cron, 매핑)
+- 생성 코드의 국소 수정으로 해결되면 fix_type=code_patch (old 는 코드에 실제 존재하는 문자열)
+- 실 인프라 정보가 없어 사람만 아는 값이면 fix_type=human
+- Airflow 로 표현 불가한 근본 제약이면 fix_type=give_up
+"""
+
+
+def node_diagnose(state: PortState, config) -> dict:
+    logs = (state.get("diagnosis") or {}).get("_logs", {})
+    logs_txt = "\n\n".join(f"### {k}\n{v[-2500:]}" for k, v in logs.items()) or "(없음)"
+    prompt = DIAGNOSE_PROMPT.format(
+        stage=state.get("stage", "?"), error=state.get("error", "")[:1200],
+        answers=json.dumps(state.get("answers", {}), ensure_ascii=False),
+        code=state.get("code", "")[:4000], logs=logs_txt[:6000])
+    try:
+        out = llm().invoke(prompt).content
+        if isinstance(out, list):
+            out = "".join(c.get("text", "") for c in out if isinstance(c, dict))
+        m = re.search(r"\{.*\}", out, re.S)
+        diag = json.loads(m.group(0)) if m else {"cause": out[:300], "fix_type": "give_up"}
+    except Exception as e:
+        diag = {"cause": f"진단 LLM 호출 실패: {e}", "fix_type": "give_up"}
+    return {"stage": "diagnose", "diagnosis": diag,
+            **_hist(state, "diagnose", diag)}
+
+
+def node_repair(state: PortState, config) -> dict:
+    diag = state.get("diagnosis", {})
+    ft = diag.get("fix_type")
+    if ft == "answers":
+        new_answers = {**state.get("answers", {}), **(diag.get("patch") or {})}
+        return {"stage": "repair", "answers": new_answers, "error": "",
+                **_hist(state, "repair_answers", diag.get("patch"))}
+    if ft == "code_patch":
+        p = diag.get("patch") or {}
+        old, new = p.get("old", ""), p.get("new", "")
+        if old and old in state.get("code", ""):
+            # 코드 직접 패치 → generate 재실행 없이 validate 로
+            return {"stage": "repair", "code": state["code"].replace(old, new, 1), "error": "",
+                    **_hist(state, "repair_code", f"{old[:80]} → {new[:80]}")}
+        return {"stage": "repair", "error": "",
+                **_hist(state, "repair_code_miss", "패치 대상 코드를 찾지 못해 재생성으로 진행")}
+    return {"stage": "repair", "error": "", **_hist(state, "repair_noop", ft)}
+
+
+def node_ask_human(state: PortState, config) -> dict:
+    diag = state.get("diagnosis", {})
+    q = diag.get("question") or "추가 정보가 필요합니다. answers 를 수정해 주세요."
+    # interrupt: 웹 UI 가 질문을 보여주고, 사람이 답하면 resume
+    human_answers = interrupt({"question": q, "cause": diag.get("cause", ""),
+                               "current_answers": state.get("answers", {})})
+    new_answers = {**state.get("answers", {}), **(human_answers or {})}
+    return {"stage": "ask_human", "answers": new_answers, "error": "",
+            **_hist(state, "human_answered", human_answers)}
+
+
+def node_success(state: PortState, config) -> dict:
+    return {"outcome": "success", "stage": "done", **_hist(state, "success")}
+
+
+def node_failure(state: PortState, config) -> dict:
+    return {"outcome": "failure", "stage": "done", **_hist(state, "failure", state.get("error", ""))}
+
+
+# ---------- edges ----------
+
+def after_local_validate(state: PortState) -> str:
+    if state.get("error"):
+        return "diagnose"
+    return "deploy" if state.get("do_deploy") else "success"
+
+
+def after_deploy(state: PortState) -> str:
+    if state.get("error"):
+        return "diagnose"
+    return "run_verify" if state.get("trigger_run") else "success"
+
+
+def after_run_verify(state: PortState) -> str:
+    return "diagnose" if state.get("error") else "success"
+
+
+def after_diagnose(state: PortState) -> str:
+    if state.get("attempt", 1) >= MAX_ATTEMPTS:
+        return "failure"
+    ft = (state.get("diagnosis") or {}).get("fix_type")
+    if ft == "human":
+        return "ask_human"
+    if ft == "give_up":
+        return "failure"
+    return "repair"
+
+
+def after_repair(state: PortState) -> str:
+    # code_patch 는 재생성 없이 바로 검증, answers 수정은 재생성
+    last = state["history"][-1]["event"] if state.get("history") else ""
+    return "local_validate" if last == "repair_code" else "generate"
+
+
+def build_graph():
+    g = StateGraph(PortState)
+    g.add_node("generate", node_generate)
+    g.add_node("local_validate", node_local_validate)
+    g.add_node("deploy", node_deploy)
+    g.add_node("run_verify", node_run_verify)
+    g.add_node("diagnose", node_diagnose)
+    g.add_node("repair", node_repair)
+    g.add_node("ask_human", node_ask_human)
+    g.add_node("success", node_success)
+    g.add_node("failure", node_failure)
+
+    g.set_entry_point("generate")
+    g.add_edge("generate", "local_validate")
+    g.add_conditional_edges("local_validate", after_local_validate,
+                            {"diagnose": "diagnose", "deploy": "deploy", "success": "success"})
+    g.add_conditional_edges("deploy", after_deploy,
+                            {"diagnose": "diagnose", "run_verify": "run_verify", "success": "success"})
+    g.add_conditional_edges("run_verify", after_run_verify,
+                            {"diagnose": "diagnose", "success": "success"})
+    g.add_conditional_edges("diagnose", after_diagnose,
+                            {"repair": "repair", "ask_human": "ask_human", "failure": "failure"})
+    g.add_conditional_edges("repair", after_repair,
+                            {"generate": "generate", "local_validate": "local_validate"})
+    g.add_edge("ask_human", "generate")
+    g.add_edge("success", END)
+    g.add_edge("failure", END)
+    return g
+
+
+CHECKPOINTER = MemorySaver()
+GRAPH = build_graph().compile(checkpointer=CHECKPOINTER)

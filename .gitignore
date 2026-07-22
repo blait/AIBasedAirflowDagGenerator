@@ -1,0 +1,19 @@
+# secrets — 절대 커밋 금지
+.db_credentials
+*.pem
+
+# 내부 데이터 (JOBPASS 백업 엑셀: 실 사용자ID/호스트/내부URL 포함 → PUBLIC repo 제외)
+JOBPASS_샘플_백업.xlsx
+uploads/
+reports/
+.archive/
+
+# 런타임/로컬 환경
+.venv/
+.airflow_home/
+generated_dags/
+__pycache__/
+*.pyc
+.DS_Store
+dags/
+analysis/raw_rows.json
