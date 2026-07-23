@@ -297,6 +297,26 @@ def agent_status(session_id: str):
     return sess
 
 
+class AgentAskReq(BaseModel):
+    text: str  # 사용자가 에이전트에게 되묻는 질문
+
+
+@app.post("/api/agent/{session_id}/ask")
+def agent_ask(session_id: str, req: AgentAskReq):
+    """waiting_human 상태에서 사용자의 질문에 즉답. 그래프는 계속 답변 대기 상태 유지."""
+    sess = AGENT_SESSIONS.get(session_id)
+    if not sess:
+        raise HTTPException(404)
+    if sess.get("status") != "waiting_human":
+        raise HTTPException(400, "사람 입력 대기 상태가 아닙니다")
+    import porting_agent as pa
+    chat = sess.setdefault("chat", [])
+    chat.append({"role": "user", "text": req.text})
+    answer = pa.answer_user_question(req.text, sess.get("question") or {}, chat)
+    chat.append({"role": "agent", "text": answer})
+    return {"answer": answer, "chat": chat}
+
+
 # ---------- 공통 ----------
 _ENV_CACHE = {"t": 0.0, "v": None}
 

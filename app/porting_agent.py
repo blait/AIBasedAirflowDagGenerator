@@ -137,11 +137,25 @@ def node_deploy(state: PortState, config) -> dict:
 
 
 def node_run_verify(state: PortState, config) -> dict:
+    import time as _time
     import mwaa_client as mc
     a, b = _span(state, "run_verify")
     _prog(config, a, "DAG 트리거 중")
-    mc.unpause(state["dag_id"])
-    rid = mc.trigger(state["dag_id"])
+    # DAG 삭제 직후 재등록 등 일시적 API 오류 대비 재시도
+    rid = None
+    last_err = None
+    for i in range(3):
+        try:
+            mc.unpause(state["dag_id"])
+            rid = mc.trigger(state["dag_id"])
+            break
+        except Exception as e:
+            last_err = e
+            _prog(config, a, f"트리거 재시도 {i+1}/3 (MWAA API 오류)")
+            _time.sleep(20)
+    if rid is None:
+        return {"stage": "run_verify", "error": f"trigger: {str(last_err)[:600]}",
+                **_hist(state, "trigger_fail", str(last_err))}
 
     def tick(run_state, elapsed, done, total):
         if total:
@@ -284,13 +298,69 @@ def _freetext_to_patch(text: str, q: str, answers: dict) -> dict:
         return {}
 
 
+ASK_PROMPT = """당신은 JOBPASS→MWAA 포팅 에이전트입니다. 지금 사람에게 질문을 던지고 답변을
+기다리는 중인데, 사람이 결정을 내리기 전에 당신에게 되물었습니다.
+아래 컨텍스트를 바탕으로 한국어로 간결하고 구체적으로 답하세요.
+- 특정 선택지를 추천할 근거가 있으면 추천과 이유를 명확히 밝히세요.
+- 모르는 것은 모른다고 하고, 확인 방법을 알려주세요.
+- 답변은 문단 1~2개, 필요시 짧은 목록.
+
+## 에이전트가 던진 질문
+{q}
+
+## 실패 원인 진단
+{cause}
+
+## 제시한 선택지
+{options}
+
+## 현재 answers 설정
+{answers}
+
+## 마지막 오류
+{error}
+
+## MWAA 에 실제 등록된 Airflow Connections
+{connections}
+
+## 이전 문답
+{chat}
+
+## 사람의 질문
+{user_q}
+"""
+
+
+def answer_user_question(user_q: str, question_ctx: dict, chat: list) -> str:
+    """waiting_human 상태에서 사용자의 되묻는 질문에 즉답 (그래프는 계속 대기)."""
+    # 실제 등록된 Connection 목록 조회 (선택에 실질적 도움)
+    try:
+        import mwaa_client as mc
+        conns = mc._rest("/connections", query={"limit": "100"}).get("connections", [])
+        conn_txt = "\n".join(f"- {c.get('connection_id')} ({c.get('conn_type')})" for c in conns) or "(없음)"
+    except Exception as e:
+        conn_txt = f"(조회 실패: {e})"
+    chat_txt = "\n".join(f"[{m['role']}] {m['text']}" for m in chat[-6:]) or "(없음)"
+    prompt = ASK_PROMPT.format(
+        q=question_ctx.get("question", ""), cause=question_ctx.get("cause", ""),
+        options=json.dumps(question_ctx.get("options", []), ensure_ascii=False),
+        answers=json.dumps(question_ctx.get("current_answers", {}), ensure_ascii=False),
+        error=question_ctx.get("error", "")[:1200],
+        connections=conn_txt, chat=chat_txt, user_q=user_q)
+    out = llm().invoke(prompt).content
+    if isinstance(out, list):
+        out = "".join(c.get("text", "") for c in out if isinstance(c, dict))
+    return out.strip()
+
+
 def node_ask_human(state: PortState, config) -> dict:
     diag = state.get("diagnosis", {})
     q = diag.get("question") or "추가 정보가 필요합니다. answers 를 수정해 주세요."
     options = diag.get("options") or []
     # interrupt: 웹 UI 가 객관식+자연어 질문을 보여주고, 사람이 답하면 resume
     human = interrupt({"question": q, "cause": diag.get("cause", ""),
-                       "options": options, "current_answers": state.get("answers", {})})
+                       "options": options, "current_answers": state.get("answers", {}),
+                       "error": state.get("error", "")})
     patch, how = {}, "none"
     if isinstance(human, dict):
         if human.get("patch"):                # 객관식 선택 or JSON 직접 입력
@@ -349,12 +419,25 @@ def after_repair(state: PortState) -> str:
     return "local_validate" if last == "repair_code" else "generate"
 
 
+def _safe(fn):
+    """노드 예외를 그래프 종료가 아니라 error 상태로 변환 → diagnose 루프로 흘림."""
+    def wrapper(state, config):
+        try:
+            return fn(state, config)
+        except Exception as e:
+            import traceback as tb
+            return {"stage": fn.__name__.replace("node_", ""),
+                    "error": f"{fn.__name__}: {str(e)[:600]}",
+                    **_hist(state, "node_exception", tb.format_exc()[-800:])}
+    return wrapper
+
+
 def build_graph():
     g = StateGraph(PortState)
-    g.add_node("generate", node_generate)
-    g.add_node("local_validate", node_local_validate)
-    g.add_node("deploy", node_deploy)
-    g.add_node("run_verify", node_run_verify)
+    g.add_node("generate", _safe(node_generate))
+    g.add_node("local_validate", _safe(node_local_validate))
+    g.add_node("deploy", _safe(node_deploy))
+    g.add_node("run_verify", _safe(node_run_verify))
     g.add_node("diagnose", node_diagnose)
     g.add_node("repair", node_repair)
     g.add_node("ask_human", node_ask_human)

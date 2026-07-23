@@ -58,6 +58,11 @@
   .opt .lbl { font-weight: 600; }
   .opt .desc { color: #64748b; font-size: 12px; margin: 3px 0 0 28px; }
   .opt .pv { color: #475569; font-size: 11px; font-family: monospace; margin: 3px 0 0 28px; word-break: break-all; }
+  /* 되묻기 채팅 */
+  .chatmsg { border-radius: 8px; padding: 8px 11px; margin: 5px 0; font-size: 12.5px; white-space: pre-wrap; }
+  .chatmsg.user { background: #dbeafe; margin-left: 40px; }
+  .chatmsg.agent { background: #f1f5f9; margin-right: 40px; }
+  .chatmsg.thinking { background: #f1f5f9; margin-right: 40px; color: #94a3b8; font-style: italic; }
 </style>
 </head>
 <body>
@@ -247,6 +252,16 @@ async function pageJob(runId, jobNameEnc) {
                   placeholder="예: PNUPB1은 db_pnupb1 커넥션 쓰고, 일단 시뮬레이션으로 돌려줘"></textarea>
                 <button onclick="agentResumeFree()" style="margin-top:6px">답변 제출 & 재개</button>
               </div>
+              <div id="agentChatBox" style="margin-top:12px;border-top:1px dashed #cbd5e1;padding-top:10px">
+                <div class="hint" style="margin-bottom:4px">💬 결정이 어려우면 에이전트에게 되물어보세요 (진행은 계속 대기)</div>
+                <div id="agentChat"></div>
+                <div style="display:flex;gap:6px;margin-top:6px">
+                  <input type="text" id="agentAskInput" style="flex:1;padding:7px 9px;border:1px solid #cbd5e1;border-radius:6px;font-size:12.5px"
+                    placeholder="예: 등록된 커넥션 목록 보여줘 / 어떤 선택지를 추천해? / simulate 로 하면 뭐가 달라져?"
+                    onkeydown="if(event.key==='Enter')agentAsk()">
+                  <button class="gray" onclick="agentAsk()">질문</button>
+                </div>
+              </div>
             </div>
             <details open><summary style="cursor:pointer;font-size:13px">에이전트 이력</summary>
               <table style="margin-top:6px"><tbody id="agentHist"></tbody></table></details>
@@ -326,16 +341,20 @@ async function agentPoll() {
      <td style="font-size:11.5px;word-break:break-all">${esc(typeof h.detail==='object'?JSON.stringify(h.detail):h.detail).slice(0,300)}</td></tr>`).join('');
   const qBox = document.getElementById('agentQ');
   if (s.status === 'waiting_human' && s.question) {
+    const wasHidden = qBox.style.display === 'none';
     qBox.style.display = '';
-    document.getElementById('agentQText').innerHTML =
-      `<div>${esc(s.question.question||'')}</div><div class="hint">원인: ${esc(s.question.cause||'')}</div>`;
-    const opts = s.question.options || [];
-    document.getElementById('agentOpts').innerHTML = opts.map((o, i) => `
-      <button class="opt" onclick='agentResumeOption(${JSON.stringify(JSON.stringify(o.patch||{}))})'>
-        <span class="num">${i+1}</span><span class="lbl">${esc(o.label||'')}</span>
-        ${o.description ? `<div class="desc">${esc(o.description)}</div>` : ''}
-        ${o.patch && Object.keys(o.patch).length ? `<div class="pv">${esc(JSON.stringify(o.patch))}</div>` : ''}
-      </button>`).join('');
+    if (wasHidden) {  // 처음 나타날 때만 렌더 (매 폴링마다 다시 그리면 채팅 입력이 끊김)
+      document.getElementById('agentQText').innerHTML =
+        `<div>${esc(s.question.question||'')}</div><div class="hint">원인: ${esc(s.question.cause||'')}</div>`;
+      const opts = s.question.options || [];
+      document.getElementById('agentOpts').innerHTML = opts.map((o, i) => `
+        <button class="opt" onclick='agentResumeOption(${JSON.stringify(JSON.stringify(o.patch||{}))})'>
+          <span class="num">${i+1}</span><span class="lbl">${esc(o.label||'')}</span>
+          ${o.description ? `<div class="desc">${esc(o.description)}</div>` : ''}
+          ${o.patch && Object.keys(o.patch).length ? `<div class="pv">${esc(JSON.stringify(o.patch))}</div>` : ''}
+        </button>`).join('');
+      renderChat(s.chat);  // 새로고침 후에도 이전 문답 복원
+    }
   } else qBox.style.display = 'none';
   if (s.status === 'done' || s.status === 'error') {
     clearInterval(agentTimer);
@@ -349,6 +368,29 @@ async function agentPoll() {
       document.getElementById('dagCode').textContent = s.code;
     }
   }
+}
+
+function renderChat(chat) {
+  document.getElementById('agentChat').innerHTML = (chat||[]).map(m =>
+    `<div class="chatmsg ${m.role}">${esc(m.text)}</div>`).join('');
+}
+
+async function agentAsk() {
+  const inp = document.getElementById('agentAskInput');
+  const text = inp.value.trim();
+  if (!text) return;
+  inp.value = ''; inp.disabled = true;
+  const chatEl = document.getElementById('agentChat');
+  chatEl.innerHTML += `<div class="chatmsg user">${esc(text)}</div><div class="chatmsg thinking" id="thinkingMsg">에이전트가 확인 중…</div>`;
+  try {
+    const r = await j(`/api/agent/${agentSession}/ask`, { method: 'POST',
+      headers: {'Content-Type':'application/json'}, body: JSON.stringify({ text }) });
+    renderChat(r.chat);
+  } catch (e) {
+    document.getElementById('thinkingMsg')?.remove();
+    chatEl.innerHTML += `<div class="chatmsg agent">⚠️ ${esc(e.message)}</div>`;
+  }
+  inp.disabled = false; inp.focus();
 }
 
 async function agentResumeOption(patchJson) {
