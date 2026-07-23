@@ -195,7 +195,9 @@ class AgentReq(BaseModel):
 
 
 class AgentResumeReq(BaseModel):
-    answers: dict  # 사람이 추가로 채운 값
+    # 객관식 선택: patch (answers 병합값) / 자연어: free_text (LLM 이 해석)
+    patch: dict | None = None
+    free_text: str | None = None
 
 
 def _agent_worker(session_id: str, run_id: str, init: dict | None, resume_value: dict | None):
@@ -281,8 +283,9 @@ def agent_resume(session_id: str, req: AgentResumeReq):
     if sess.get("status") != "waiting_human":
         raise HTTPException(400, "사람 입력 대기 상태가 아닙니다")
     sess.update(status="running", question=None)
+    resume_value = {"patch": req.patch, "free_text": req.free_text}
     threading.Thread(target=_agent_worker,
-                     args=(session_id, sess["run_id"], None, req.answers), daemon=True).start()
+                     args=(session_id, sess["run_id"], None, resume_value), daemon=True).start()
     return {"ok": True}
 
 

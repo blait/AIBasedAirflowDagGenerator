@@ -48,6 +48,16 @@
   .pbar .pct { position: absolute; inset: 0; text-align: center; font-size: 11.5px; line-height: 18px; color: #16324f; font-weight: 600; }
   @keyframes slide { 0% { margin-left: -30%; } 100% { margin-left: 100%; } }
   .plabel { font-size: 12.5px; color: #475569; }
+  /* 객관식 옵션 카드 (claude code 스타일) */
+  .opt { display: block; width: 100%; text-align: left; background: #fff; color: #1a2733;
+         border: 1.5px solid #cbd5e1; border-radius: 8px; padding: 10px 12px; margin: 6px 0;
+         cursor: pointer; font-size: 13px; transition: border-color .15s, background .15s; }
+  .opt:hover { border-color: #2b6cb0; background: #ebf4ff; }
+  .opt .num { display: inline-block; width: 20px; height: 20px; line-height: 20px; text-align: center;
+              background: #2b6cb0; color: #fff; border-radius: 5px; font-size: 11.5px; font-weight: 700; margin-right: 8px; }
+  .opt .lbl { font-weight: 600; }
+  .opt .desc { color: #64748b; font-size: 12px; margin: 3px 0 0 28px; }
+  .opt .pv { color: #475569; font-size: 11px; font-family: monospace; margin: 3px 0 0 28px; word-break: break-all; }
 </style>
 </head>
 <body>
@@ -230,9 +240,13 @@ async function pageJob(runId, jobNameEnc) {
             <div id="agentQ" style="display:none" class="warn">
               <b>🙋 에이전트 질문</b>
               <div id="agentQText" style="margin:6px 0"></div>
-              <textarea id="agentQAns" rows="3" style="width:100%;font-size:12.5px"
-                placeholder='JSON 으로 answers 에 병합할 값 입력 예: {"db_conn_map": "PNUPB1=db_pnupb1"}'></textarea>
-              <button onclick="agentResume()" style="margin-top:6px">답변 제출 & 재개</button>
+              <div id="agentOpts"></div>
+              <div class="opt-free" id="agentFreeBox">
+                <div class="hint" style="margin:8px 0 4px">또는 직접 입력 (자연어 가능 — 에이전트가 해석합니다)</div>
+                <textarea id="agentQAns" rows="2" style="width:100%;font-size:12.5px"
+                  placeholder="예: PNUPB1은 db_pnupb1 커넥션 쓰고, 일단 시뮬레이션으로 돌려줘"></textarea>
+                <button onclick="agentResumeFree()" style="margin-top:6px">답변 제출 & 재개</button>
+              </div>
             </div>
             <details open><summary style="cursor:pointer;font-size:13px">에이전트 이력</summary>
               <table style="margin-top:6px"><tbody id="agentHist"></tbody></table></details>
@@ -315,6 +329,13 @@ async function agentPoll() {
     qBox.style.display = '';
     document.getElementById('agentQText').innerHTML =
       `<div>${esc(s.question.question||'')}</div><div class="hint">원인: ${esc(s.question.cause||'')}</div>`;
+    const opts = s.question.options || [];
+    document.getElementById('agentOpts').innerHTML = opts.map((o, i) => `
+      <button class="opt" onclick='agentResumeOption(${JSON.stringify(JSON.stringify(o.patch||{}))})'>
+        <span class="num">${i+1}</span><span class="lbl">${esc(o.label||'')}</span>
+        ${o.description ? `<div class="desc">${esc(o.description)}</div>` : ''}
+        ${o.patch && Object.keys(o.patch).length ? `<div class="pv">${esc(JSON.stringify(o.patch))}</div>` : ''}
+      </button>`).join('');
   } else qBox.style.display = 'none';
   if (s.status === 'done' || s.status === 'error') {
     clearInterval(agentTimer);
@@ -330,12 +351,20 @@ async function agentPoll() {
   }
 }
 
-async function agentResume() {
-  let v;
-  try { v = JSON.parse(document.getElementById('agentQAns').value || '{}'); }
-  catch { return alert('JSON 형식이 잘못되었습니다'); }
+async function agentResumeOption(patchJson) {
   await j(`/api/agent/${agentSession}/resume`, { method: 'POST', headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ answers: v }) });
+    body: JSON.stringify({ patch: JSON.parse(patchJson) }) });
+  agentTimer = setInterval(agentPoll, 1500);
+}
+
+async function agentResumeFree() {
+  const text = document.getElementById('agentQAns').value.trim();
+  if (!text) return alert('답변을 입력해주세요');
+  let body;
+  try { body = { patch: JSON.parse(text) }; }        // JSON 이면 그대로 patch 로
+  catch { body = { free_text: text }; }              // 아니면 자연어 → 에이전트가 해석
+  await j(`/api/agent/${agentSession}/resume`, { method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify(body) });
   agentTimer = setInterval(agentPoll, 1500);
 }
 

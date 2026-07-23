@@ -190,8 +190,14 @@ JSON 만 출력하세요:
  "fix_type": "answers | code_patch | human | give_up",
  "patch": {{...answers 에 병합할 키/값...}} 또는 {{"old": "찾을 코드", "new": "바꿀 코드"}},
  "question": "fix_type=human 일 때 사람에게 물을 질문 (필요한 값 명시)",
+ "options": [
+   {{"label": "짧은 선택지 라벨", "description": "이 선택의 의미/영향 한 줄", "patch": {{...선택 시 answers 에 병합할 키/값...}}}}
+ ],
  "confidence": 0.0~1.0
 }}
+- fix_type=human 이면 options 에 가장 가능성 높은 선택지 2~4개를 제시하라 (예: 등록되어 있을 법한
+  conn_id 후보, simulate 모드로 전환 등). 각 patch 는 그 선택을 answers 에 반영하는 값이어야 한다.
+  사람은 선택지 외에 자연어로 직접 답할 수도 있다.
 - answers 수정으로 해결되면 fix_type=answers (예: 잘못된 conn_id, cron, 매핑)
 - 생성 코드의 국소 수정으로 해결되면 fix_type=code_patch (old 는 코드에 실제 존재하는 문자열)
 - 실 인프라 정보가 없어 사람만 아는 값이면 fix_type=human
@@ -253,15 +259,49 @@ def node_repair(state: PortState, config) -> dict:
     return {"stage": "repair", "error": "", **_hist(state, "repair_noop", ft)}
 
 
+FREETEXT_PROMPT = """사람의 자연어 답변을 answers 에 병합할 JSON 으로 변환하라.
+
+에이전트 질문: {q}
+현재 answers: {answers}
+answers 키 설명: schedule_cron(cron식), execution_mode(simulate|live),
+agent_conn_map("HOST=conn_id,.."), db_conn_map("DB=conn_id,.."), trigger_dag_map("경로일부=dag_id,..")
+
+사람 답변: {text}
+
+JSON 객체만 출력 (answers 에 병합할 키/값). 기존 값을 유지해야 하는 키는 포함하지 마라.
+변환할 수 없으면 {{}} 를 출력하라."""
+
+
+def _freetext_to_patch(text: str, q: str, answers: dict) -> dict:
+    try:
+        out = llm().invoke(FREETEXT_PROMPT.format(
+            q=q, answers=json.dumps(answers, ensure_ascii=False), text=text)).content
+        if isinstance(out, list):
+            out = "".join(c.get("text", "") for c in out if isinstance(c, dict))
+        m = re.search(r"\{.*\}", out, re.S)
+        return json.loads(m.group(0)) if m else {}
+    except Exception:
+        return {}
+
+
 def node_ask_human(state: PortState, config) -> dict:
     diag = state.get("diagnosis", {})
     q = diag.get("question") or "추가 정보가 필요합니다. answers 를 수정해 주세요."
-    # interrupt: 웹 UI 가 질문을 보여주고, 사람이 답하면 resume
-    human_answers = interrupt({"question": q, "cause": diag.get("cause", ""),
-                               "current_answers": state.get("answers", {})})
-    new_answers = {**state.get("answers", {}), **(human_answers or {})}
+    options = diag.get("options") or []
+    # interrupt: 웹 UI 가 객관식+자연어 질문을 보여주고, 사람이 답하면 resume
+    human = interrupt({"question": q, "cause": diag.get("cause", ""),
+                       "options": options, "current_answers": state.get("answers", {})})
+    patch, how = {}, "none"
+    if isinstance(human, dict):
+        if human.get("patch"):                # 객관식 선택 or JSON 직접 입력
+            patch, how = human["patch"], "option"
+        elif human.get("free_text"):          # 자연어 → LLM 변환
+            _prog(config, -1, "자연어 답변 해석 중")
+            patch = _freetext_to_patch(human["free_text"], q, state.get("answers", {}))
+            how = f"free_text: {human['free_text'][:120]}"
+    new_answers = {**state.get("answers", {}), **patch}
     return {"stage": "ask_human", "answers": new_answers, "error": "",
-            **_hist(state, "human_answered", human_answers)}
+            **_hist(state, "human_answered", {"how": how, "patch": patch})}
 
 
 def node_success(state: PortState, config) -> dict:
