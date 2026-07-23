@@ -237,7 +237,7 @@ async function pageJob(runId, jobNameEnc) {
           <button onclick="agentRun('preview')">DAG 생성 & 검증 (미리보기)</button>
           <button class="green" onclick="agentRun('deploy')">🚀 S3 배포</button>
           <button class="green" onclick="agentRun('verify')">🚀 배포 + 실행 검증</button>
-          <div class="hint" style="margin-top:6px">세 버튼 모두 동일한 포팅 에이전트 그래프를 실행합니다 — 미리보기는 로컬 검증까지, 배포는 S3/MWAA 등록까지, 실행 검증은 끝까지. 실패 시 자동 진단·수리(최대 3회) 또는 추가 질문 후 재개합니다.</div>
+          <div class="hint" style="margin-top:6px">세 버튼 모두 동일한 포팅 에이전트 그래프를 실행합니다 — 미리보기는 로컬 검증까지, 배포는 S3/MWAA 등록까지, 실행 검증은 끝까지. 실패 시 에이전트가 진단해 수정안을 제시하며, 재시도는 항상 사용자 승인을 거칩니다.</div>
           <div id="agentBox" style="display:none">
             <div class="pbar"><div class="fill" id="agentFill" style="width:0%"></div><div class="pct" id="agentPct"></div></div>
             <div class="plabel" id="agentPLabel"></div>
@@ -333,7 +333,7 @@ async function agentPoll() {
          document.getElementById('agentPLabel'), s.progress, s.progress_label, s.status, s.outcome);
   const stEl = document.getElementById('agentStage');
   const badge = s.status === 'running' ? '⏳' : s.status === 'waiting_human' ? '🙋' : s.outcome === 'success' ? '✅' : '❌';
-  stEl.innerHTML = `${badge} <b>${s.status}</b> · 시도 ${s.attempt||0}/3 · 단계: ${s.stage||''}`
+  stEl.innerHTML = `${badge} <b>${s.status}</b> · 시도 ${s.attempt||0} · 단계: ${s.stage||''}`
     + (s.dag_id ? ` · <code style="font-size:11px">${s.dag_id}</code>` : '')
     + (s.report ? ` · 레포트: ${s.report}` : '') + (s.error ? ` · <span class="fail">${esc(s.error)}</span>` : '');
   document.getElementById('agentHist').innerHTML = (s.history||[]).map(h =>

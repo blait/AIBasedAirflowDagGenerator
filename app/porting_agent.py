@@ -1,14 +1,14 @@
-"""LangGraph 기반 포팅 에이전트: 검증-진단-수리 루프 + human-in-the-loop.
+"""LangGraph 기반 포팅 에이전트: 검증-진단 + human-in-the-loop.
 
 그래프:
-  generate → local_validate ─fail→ diagnose → repair ─→ generate (루프)
-                │ok                    │need_human
+  generate → local_validate ─fail→ diagnose (LLM 로그 분석)
+                │ok                    │수정안 있음/사람만 아는 값
                 ▼                      ▼
-             deploy → run_verify   ask_human (interrupt: 사람 답변 대기)
-                │ok        │fail
-                ▼          └→ diagnose (MWAA 로그 분석) → repair → generate
-             success
-최대 MAX_ATTEMPTS 회 초과 시 → failure (전체 이력이 레포트 근거)
+             deploy → run_verify   ask_human (interrupt: 수정안을 옵션으로 제안,
+                │ok        │fail              사람이 승인/수정해야만 재시도)
+                ▼          └→ diagnose        │ 답변
+             success                          └→ generate (재시도)
+자동 재시도 없음 — 모든 재시도는 사람 승인을 거친다. 근본 제약이면 failure 레포트.
 """
 from __future__ import annotations
 
@@ -24,7 +24,6 @@ from langgraph.types import Command, interrupt
 from dag_generator import generate_dag
 from validator import validate_dag_code
 
-MAX_ATTEMPTS = 3
 MODEL_ID = "global.anthropic.claude-sonnet-4-6"
 
 _llm = None
@@ -41,7 +40,7 @@ class PortState(TypedDict, total=False):
     # 입력
     run_id: str
     job_name: str
-    answers: dict            # 사람이 채운 값 (repair 가 수정할 수 있음)
+    answers: dict            # 사람이 채운 값 (승인된 수정안이 병합됨)
     prefix: str
     do_deploy: bool          # False 면 local_validate 까지만
     trigger_run: bool
@@ -55,6 +54,9 @@ class PortState(TypedDict, total=False):
     # 진단 결과
     diagnosis: dict          # {cause, fix_type: answers|code|human|give_up, patch, question}
     error: str
+    # ask_human 라우팅 플래그
+    _user_abort: bool
+    _code_patched: bool
     # 결과
     outcome: Literal["success", "failure", ""]
     final_report: dict
@@ -223,7 +225,7 @@ JSON 만 출력하세요:
 
 
 def node_diagnose(state: PortState, config) -> dict:
-    _prog(config, -1, f"실패 진단 중 (LLM 로그 분석, 시도 {state.get('attempt',1)}/{MAX_ATTEMPTS})")
+    _prog(config, -1, "실패 진단 중 (LLM 로그 분석)")
     logs = (state.get("diagnosis") or {}).get("_logs", {})
     logs_txt = "\n\n".join(f"### {k}\n{v[-2500:]}" for k, v in logs.items()) or "(없음)"
     prompt = DIAGNOSE_PROMPT.format(
@@ -251,26 +253,6 @@ def node_diagnose(state: PortState, config) -> dict:
         diag = {"cause": f"진단 LLM 호출 실패: {e}", "fix_type": "give_up"}
     return {"stage": "diagnose", "diagnosis": diag,
             **_hist(state, "diagnose", diag)}
-
-
-def node_repair(state: PortState, config) -> dict:
-    _prog(config, -1, "자동 수리 적용 중")
-    diag = state.get("diagnosis", {})
-    ft = diag.get("fix_type")
-    if ft == "answers":
-        new_answers = {**state.get("answers", {}), **(diag.get("patch") or {})}
-        return {"stage": "repair", "answers": new_answers, "error": "",
-                **_hist(state, "repair_answers", diag.get("patch"))}
-    if ft == "code_patch":
-        p = diag.get("patch") or {}
-        old, new = p.get("old", ""), p.get("new", "")
-        if old and old in state.get("code", ""):
-            # 코드 직접 패치 → generate 재실행 없이 validate 로
-            return {"stage": "repair", "code": state["code"].replace(old, new, 1), "error": "",
-                    **_hist(state, "repair_code", f"{old[:80]} → {new[:80]}")}
-        return {"stage": "repair", "error": "",
-                **_hist(state, "repair_code_miss", "패치 대상 코드를 찾지 못해 재생성으로 진행")}
-    return {"stage": "repair", "error": "", **_hist(state, "repair_noop", ft)}
 
 
 FREETEXT_PROMPT = """사람의 자연어 답변을 answers 에 병합할 JSON 으로 변환하라.
@@ -355,8 +337,24 @@ def answer_user_question(user_q: str, question_ctx: dict, chat: list) -> str:
 
 def node_ask_human(state: PortState, config) -> dict:
     diag = state.get("diagnosis", {})
+    ft = diag.get("fix_type")
     q = diag.get("question") or "추가 정보가 필요합니다. answers 를 수정해 주세요."
-    options = diag.get("options") or []
+    options = list(diag.get("options") or [])
+    # 자동 재시도 없음: 에이전트가 스스로 찾은 수정안도 사람 승인을 받아 재시도한다
+    if ft == "answers" and diag.get("patch"):
+        q = diag.get("question") or "에이전트가 수정안을 찾았습니다. 적용하고 재시도할까요?"
+        options.insert(0, {"label": "✔ 에이전트 수정안 적용 & 재시도",
+                           "description": diag.get("cause", "")[:150],
+                           "patch": diag["patch"]})
+    elif ft == "code_patch" and diag.get("patch"):
+        q = diag.get("question") or "에이전트가 코드 수정안을 찾았습니다. 적용하고 재시도할까요?"
+        options.insert(0, {"label": "✔ 코드 수정안 적용 & 재시도",
+                           "description": diag.get("cause", "")[:150],
+                           "patch": {"_apply_code_patch": True}})
+    if not any(o.get("patch") == {} or o.get("label", "").startswith("중단") for o in options):
+        options.append({"label": "중단 (실패 레포트 작성)",
+                        "description": "재시도하지 않고 원인을 레포트로 남깁니다",
+                        "patch": {"_abort": True}})
     # interrupt: 웹 UI 가 객관식+자연어 질문을 보여주고, 사람이 답하면 resume
     human = interrupt({"question": q, "cause": diag.get("cause", ""),
                        "options": options, "current_answers": state.get("answers", {}),
@@ -369,8 +367,26 @@ def node_ask_human(state: PortState, config) -> dict:
             _prog(config, -1, "자연어 답변 해석 중")
             patch = _freetext_to_patch(human["free_text"], q, state.get("answers", {}))
             how = f"free_text: {human['free_text'][:120]}"
+    # 특수 선택 처리 (라우팅 플래그는 매번 명시적으로 리셋)
+    if patch.get("_abort"):
+        return {"stage": "ask_human", "error": state.get("error", "사용자 중단"),
+                "diagnosis": {**diag, "fix_type": "give_up"},
+                "_user_abort": True, "_code_patched": False,
+                **_hist(state, "human_abort", "사용자가 중단 선택")}
+    if patch.get("_apply_code_patch"):
+        p = diag.get("patch") or {}
+        old, new = p.get("old", ""), p.get("new", "")
+        code = state.get("code", "")
+        if old and old in code:
+            return {"stage": "ask_human", "code": code.replace(old, new, 1), "error": "",
+                    "_user_abort": False, "_code_patched": True,
+                    **_hist(state, "human_approved_code_patch", f"{old[:80]} → {new[:80]}")}
+        return {"stage": "ask_human", "error": "",
+                "_user_abort": False, "_code_patched": False,
+                **_hist(state, "code_patch_miss", "패치 대상 미발견 → 재생성")}
     new_answers = {**state.get("answers", {}), **patch}
     return {"stage": "ask_human", "answers": new_answers, "error": "",
+            "_user_abort": False, "_code_patched": False,
             **_hist(state, "human_answered", {"how": how, "patch": patch})}
 
 
@@ -403,20 +419,19 @@ def after_run_verify(state: PortState) -> str:
 
 
 def after_diagnose(state: PortState) -> str:
-    if state.get("attempt", 1) >= MAX_ATTEMPTS:
-        return "failure"
     ft = (state.get("diagnosis") or {}).get("fix_type")
-    if ft == "human":
-        return "ask_human"
     if ft == "give_up":
         return "failure"
-    return "repair"
+    # 자동 재시도 없음: 수정안이 있어도 반드시 사람 승인(ask_human)을 거친다
+    return "ask_human"
 
 
-def after_repair(state: PortState) -> str:
-    # code_patch 는 재생성 없이 바로 검증, answers 수정은 재생성
-    last = state["history"][-1]["event"] if state.get("history") else ""
-    return "local_validate" if last == "repair_code" else "generate"
+def after_ask_human(state: PortState) -> str:
+    if state.get("_user_abort"):
+        return "failure"
+    if state.get("_code_patched"):
+        return "local_validate"  # 승인된 코드 패치는 재생성 없이 바로 검증
+    return "generate"
 
 
 def _safe(fn):
@@ -439,7 +454,6 @@ def build_graph():
     g.add_node("deploy", _safe(node_deploy))
     g.add_node("run_verify", _safe(node_run_verify))
     g.add_node("diagnose", node_diagnose)
-    g.add_node("repair", node_repair)
     g.add_node("ask_human", node_ask_human)
     g.add_node("success", node_success)
     g.add_node("failure", node_failure)
@@ -453,10 +467,10 @@ def build_graph():
     g.add_conditional_edges("run_verify", after_run_verify,
                             {"diagnose": "diagnose", "success": "success"})
     g.add_conditional_edges("diagnose", after_diagnose,
-                            {"repair": "repair", "ask_human": "ask_human", "failure": "failure"})
-    g.add_conditional_edges("repair", after_repair,
-                            {"generate": "generate", "local_validate": "local_validate"})
-    g.add_edge("ask_human", "generate")
+                            {"ask_human": "ask_human", "failure": "failure"})
+    g.add_conditional_edges("ask_human", after_ask_human,
+                            {"generate": "generate", "local_validate": "local_validate",
+                             "failure": "failure"})
     g.add_edge("success", END)
     g.add_edge("failure", END)
     return g
