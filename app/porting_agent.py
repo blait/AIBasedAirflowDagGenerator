@@ -1,14 +1,15 @@
-"""LangGraph 기반 포팅 에이전트: 검증-진단 + human-in-the-loop.
+"""LangGraph 기반 포팅 에이전트: 검증-진단-수리 루프 + human-in-the-loop.
 
 그래프:
   generate → local_validate ─fail→ diagnose (LLM 로그 분석)
-                │ok                    │수정안 있음/사람만 아는 값
-                ▼                      ▼
-             deploy → run_verify   ask_human (interrupt: 수정안을 옵션으로 제안,
-                │ok        │fail              사람이 승인/수정해야만 재시도)
-                ▼          └→ diagnose        │ 답변
-             success                          └→ generate (재시도)
-자동 재시도 없음 — 모든 재시도는 사람 승인을 거친다. 근본 제약이면 failure 레포트.
+                │ok                 │ 고칠 수 있음        │ 사람만 아는 값
+                ▼                   ▼                    ▼
+             deploy → run_verify  repair (자동 수리)   ask_human (interrupt)
+                │ok        │fail    │                    │ 답변
+                ▼          └→ diagnose ←─ 재시도 ────────┘
+             success
+횟수 상한 없음. 단 같은 수정을 반복 제안하면(진전 없음) 사람에게 넘긴다.
+근본 제약(give_up)이면 failure 레포트.
 """
 from __future__ import annotations
 
@@ -57,6 +58,8 @@ class PortState(TypedDict, total=False):
     # ask_human 라우팅 플래그
     _user_abort: bool
     _code_patched: bool
+    # 루프 방지: 이미 시도한 수정안 시그니처 (같은 패치 반복 제안 시 사람에게 에스컬레이션)
+    tried_patches: list
     # 결과
     outcome: Literal["success", "failure", ""]
     final_report: dict
@@ -143,18 +146,18 @@ def node_run_verify(state: PortState, config) -> dict:
     import mwaa_client as mc
     a, b = _span(state, "run_verify")
     _prog(config, a, "DAG 트리거 중")
-    # DAG 삭제 직후 재등록 등 일시적 API 오류 대비 재시도
+    # DAG 재등록 직후엔 MWAA API 가 수 분간 트리거를 거부할 수 있음 → 최대 ~5분 재시도
     rid = None
     last_err = None
-    for i in range(3):
+    for i in range(10):
         try:
             mc.unpause(state["dag_id"])
             rid = mc.trigger(state["dag_id"])
             break
         except Exception as e:
             last_err = e
-            _prog(config, a, f"트리거 재시도 {i+1}/3 (MWAA API 오류)")
-            _time.sleep(20)
+            _prog(config, a, f"트리거 재시도 {i+1}/10 — DAG 등록 안정화 대기 (MWAA API 오류)")
+            _time.sleep(30)
     if rid is None:
         return {"stage": "run_verify", "error": f"trigger: {str(last_err)[:600]}",
                 **_hist(state, "trigger_fail", str(last_err))}
@@ -255,6 +258,37 @@ def node_diagnose(state: PortState, config) -> dict:
             **_hist(state, "diagnose", diag)}
 
 
+def _patch_sig(diag: dict) -> str:
+    """수정안의 동일성 비교용 시그니처."""
+    return json.dumps({"ft": diag.get("fix_type"), "patch": diag.get("patch")},
+                      ensure_ascii=False, sort_keys=True)
+
+
+def node_repair(state: PortState, config) -> dict:
+    """진단이 낸 수정안을 자동 적용. 같은 수정안 반복이면 적용하지 않음(라우팅이 사람에게 넘김)."""
+    _prog(config, -1, "자동 수리 적용 중")
+    diag = state.get("diagnosis", {})
+    ft = diag.get("fix_type")
+    tried = list(state.get("tried_patches") or [])
+    tried.append(_patch_sig(diag))
+    if ft == "answers":
+        new_answers = {**state.get("answers", {}), **(diag.get("patch") or {})}
+        return {"stage": "repair", "answers": new_answers, "error": "",
+                "tried_patches": tried, "_code_patched": False,
+                **_hist(state, "repair_answers", diag.get("patch"))}
+    if ft == "code_patch":
+        p = diag.get("patch") or {}
+        old, new = p.get("old", ""), p.get("new", "")
+        if old and old in state.get("code", ""):
+            return {"stage": "repair", "code": state["code"].replace(old, new, 1), "error": "",
+                    "tried_patches": tried, "_code_patched": True,
+                    **_hist(state, "repair_code", f"{old[:80]} → {new[:80]}")}
+        return {"stage": "repair", "error": "", "tried_patches": tried, "_code_patched": False,
+                **_hist(state, "repair_code_miss", "패치 대상 코드를 찾지 못해 재생성으로 진행")}
+    return {"stage": "repair", "error": "", "tried_patches": tried, "_code_patched": False,
+            **_hist(state, "repair_noop", ft)}
+
+
 FREETEXT_PROMPT = """사람의 자연어 답변을 answers 에 병합할 JSON 으로 변환하라.
 
 에이전트 질문: {q}
@@ -340,18 +374,14 @@ def node_ask_human(state: PortState, config) -> dict:
     ft = diag.get("fix_type")
     q = diag.get("question") or "추가 정보가 필요합니다. answers 를 수정해 주세요."
     options = list(diag.get("options") or [])
-    # 자동 재시도 없음: 에이전트가 스스로 찾은 수정안도 사람 승인을 받아 재시도한다
-    if ft == "answers" and diag.get("patch"):
-        q = diag.get("question") or "에이전트가 수정안을 찾았습니다. 적용하고 재시도할까요?"
-        options.insert(0, {"label": "✔ 에이전트 수정안 적용 & 재시도",
+    # 자동 수리가 진전 없이 같은 수정을 반복해 에스컬레이션된 경우: 수정안을 옵션으로 제시
+    if ft in ("answers", "code_patch") and diag.get("patch"):
+        q = diag.get("question") or (
+            "같은 수정안이 반복 제안되어 자동 수리를 멈췄습니다. 어떻게 진행할까요?")
+        options.insert(0, {"label": "✔ 에이전트 수정안으로 한 번 더 재시도",
                            "description": diag.get("cause", "")[:150],
-                           "patch": diag["patch"]})
-    elif ft == "code_patch" and diag.get("patch"):
-        q = diag.get("question") or "에이전트가 코드 수정안을 찾았습니다. 적용하고 재시도할까요?"
-        options.insert(0, {"label": "✔ 코드 수정안 적용 & 재시도",
-                           "description": diag.get("cause", "")[:150],
-                           "patch": {"_apply_code_patch": True}})
-    if not any(o.get("patch") == {} or o.get("label", "").startswith("중단") for o in options):
+                           "patch": diag["patch"] if ft == "answers" else {"_apply_code_patch": True}})
+    if not any(o.get("label", "").startswith("중단") for o in options):
         options.append({"label": "중단 (실패 레포트 작성)",
                         "description": "재시도하지 않고 원인을 레포트로 남깁니다",
                         "patch": {"_abort": True}})
@@ -419,11 +449,22 @@ def after_run_verify(state: PortState) -> str:
 
 
 def after_diagnose(state: PortState) -> str:
-    ft = (state.get("diagnosis") or {}).get("fix_type")
+    diag = state.get("diagnosis") or {}
+    ft = diag.get("fix_type")
     if ft == "give_up":
         return "failure"
-    # 자동 재시도 없음: 수정안이 있어도 반드시 사람 승인(ask_human)을 거친다
-    return "ask_human"
+    if ft == "human":
+        return "ask_human"
+    # 자동 수리 가능(answers/code_patch) — 단 같은 수정안을 이미 시도했다면
+    # 진전이 없는 것이므로 사람에게 에스컬레이션 (횟수 상한 대신 진전 검사)
+    if _patch_sig(diag) in (state.get("tried_patches") or []):
+        return "ask_human"
+    return "repair"
+
+
+def after_repair(state: PortState) -> str:
+    # 코드 패치 성공 시 재생성 없이 바로 검증, 그 외엔 재생성
+    return "local_validate" if state.get("_code_patched") else "generate"
 
 
 def after_ask_human(state: PortState) -> str:
@@ -454,6 +495,7 @@ def build_graph():
     g.add_node("deploy", _safe(node_deploy))
     g.add_node("run_verify", _safe(node_run_verify))
     g.add_node("diagnose", node_diagnose)
+    g.add_node("repair", node_repair)
     g.add_node("ask_human", node_ask_human)
     g.add_node("success", node_success)
     g.add_node("failure", node_failure)
@@ -467,7 +509,9 @@ def build_graph():
     g.add_conditional_edges("run_verify", after_run_verify,
                             {"diagnose": "diagnose", "success": "success"})
     g.add_conditional_edges("diagnose", after_diagnose,
-                            {"ask_human": "ask_human", "failure": "failure"})
+                            {"repair": "repair", "ask_human": "ask_human", "failure": "failure"})
+    g.add_conditional_edges("repair", after_repair,
+                            {"generate": "generate", "local_validate": "local_validate"})
     g.add_conditional_edges("ask_human", after_ask_human,
                             {"generate": "generate", "local_validate": "local_validate",
                              "failure": "failure"})
