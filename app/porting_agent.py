@@ -187,23 +187,36 @@ def node_run_verify(state: PortState, config) -> dict:
         return {"stage": "run_verify", "error": f"trigger: {str(last_err)[:600]}",
                 **_hist(state, "trigger_fail", str(last_err))}
 
-    def tick(run_state, elapsed, done, total):
-        if total:
-            # 태스크 완료 비율 기반 + 하한으로 경과시간 반영
-            frac = max(done / total, min(elapsed / 1200, 0.9))
-            _prog(config, a + (b - a) * frac,
-                  f"실행 중 ({run_state}) — 태스크 {done}/{total} 완료")
-        else:
-            _prog(config, a + (b - a) * min(elapsed / 1200, 0.9),
-                  f"실행 대기 중 ({run_state})")
+    RUN_TIMEOUT = 36000  # 10시간 — 상한일 뿐, run 이 끝나면 즉시 판정
 
-    _feed(config, "action", "▶️ DAG 트리거 — 실행 검증 시작", f"run_id: {rid}")
-    rr = mc.wait_run(state["dag_id"], rid, timeout_sec=1200, on_tick=tick)
+    def tick(run_state, elapsed, done, total):
+        mins = int(elapsed // 60)
+        if total:
+            # 태스크 완료 비율 기반 진행률 (경과시간 하한 제거 — 긴 run 에서 과대표시 방지)
+            frac = done / total if total else 0
+            _prog(config, a + (b - a) * frac,
+                  f"실행 중 ({run_state}) — 태스크 {done}/{total} 완료 · {mins}분 경과")
+        else:
+            _prog(config, a, f"실행 대기 중 ({run_state}) · {mins}분 경과")
+
+    _feed(config, "action", "▶️ DAG 트리거 — 실행 검증 시작", f"run_id: {rid} (대기 한도 10시간)")
+    rr = mc.wait_run(state["dag_id"], rid, timeout_sec=RUN_TIMEOUT, on_tick=tick)
     if rr["state"] == "success":
         tasks_summary = "\n".join(f"· {t['task_id']}: {t['state']}" for t in rr.get("tasks", [])[:20])
         _feed(config, "action", "✅ 실행 성공 — 전체 태스크 완료", tasks_summary)
         return {"stage": "run_verify", "error": "", "final_report": {"run": rr},
                 **_hist(state, "run_verify", "success")}
+    if rr["state"] == "timeout":
+        # 대기 한도 초과 — run 은 MWAA 에서 계속 돌고 있을 수 있음. 실패 진단이 아니라 정직하게 보고
+        still = [t for t in rr.get("tasks", []) if t["state"] in ("running", "queued", "scheduled")]
+        _feed(config, "action", "⏰ 실행 검증 대기 한도(10시간) 초과",
+              f"run 은 MWAA 에서 계속 실행 중일 수 있습니다. 미완료 태스크 {len(still)}개\n"
+              "Airflow UI 에서 직접 확인하세요.")
+        return {"stage": "run_verify",
+                "error": f"run: 대기 한도 초과 (MWAA 에서 계속 실행 중일 수 있음, run_id={rid})",
+                "diagnosis": {"cause": "실행이 대기 한도(10시간) 내에 끝나지 않음 — 실패가 아니라 미완료. "
+                                       "Airflow UI 에서 run 상태를 확인하세요.", "fix_type": "give_up"},
+                **_hist(state, "run_timeout", f"run_id={rid}")}
     failed = [t for t in rr.get("tasks", []) if t["state"] not in ("success", "skipped", None)]
     _feed(config, "action", f"❌ 실행 {rr['state']} — 실패 태스크 {len(failed)}개",
           "\n".join(f"· {t['task_id']} ({t['state']})" for t in failed[:10]))
@@ -502,7 +515,12 @@ def after_deploy(state: PortState) -> str:
 
 
 def after_run_verify(state: PortState) -> str:
-    return "diagnose" if state.get("error") else "success"
+    if not state.get("error"):
+        return "success"
+    # 대기 한도 초과는 실패 원인 분석 대상이 아님 — 미완료로 정직하게 레포트
+    if "대기 한도 초과" in state.get("error", ""):
+        return "failure"
+    return "diagnose"
 
 
 def after_diagnose(state: PortState) -> str:
@@ -564,7 +582,7 @@ def build_graph():
     g.add_conditional_edges("deploy", after_deploy,
                             {"diagnose": "diagnose", "run_verify": "run_verify", "success": "success"})
     g.add_conditional_edges("run_verify", after_run_verify,
-                            {"diagnose": "diagnose", "success": "success"})
+                            {"diagnose": "diagnose", "success": "success", "failure": "failure"})
     g.add_conditional_edges("diagnose", after_diagnose,
                             {"repair": "repair", "ask_human": "ask_human", "failure": "failure"})
     g.add_conditional_edges("repair", after_repair,
