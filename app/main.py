@@ -301,6 +301,16 @@ def agent_status(session_id: str):
     return sess
 
 
+@app.get("/api/runs/{run_id}/jobs/{job_name}/session")
+def job_latest_session(run_id: str, job_name: str):
+    """해당 job 의 가장 최근 에이전트 세션 — 페이지 재진입 시 피드/상태 복원용."""
+    latest = None
+    for sid, s in AGENT_SESSIONS.items():
+        if s.get("run_id") == run_id and s.get("job_name") == job_name:
+            latest = sid  # dict 는 삽입순 유지 → 마지막 매치가 최신
+    return {"session_id": latest}
+
+
 class AgentAskReq(BaseModel):
     text: str  # 사용자가 에이전트에게 되묻는 질문
 
