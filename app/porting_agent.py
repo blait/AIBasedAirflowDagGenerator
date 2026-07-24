@@ -80,6 +80,16 @@ def _prog(config, percent: float, label: str):
             pass
 
 
+def _feed(config, kind: str, title: str, detail: str = ""):
+    """실시간 활동 피드. kind: 'action'(수행 — 잘 보이게) | 'think'(생각 — 접을 수 있게)."""
+    cb = config["configurable"].get("feed")
+    if cb:
+        try:
+            cb(kind, title, str(detail)[:4000])
+        except Exception:
+            pass
+
+
 # 단계별 진행률 구간: (시작%, 끝%) — do_deploy 여부에 따라 스케일이 다름
 STAGE_SPAN = {
     True:  {"generate": (0, 8), "local_validate": (8, 20), "deploy": (20, 55),
@@ -97,24 +107,35 @@ def _span(state: PortState, stage: str) -> tuple:
 def node_generate(state: PortState, config) -> dict:
     a, b = _span(state, "generate")
     _prog(config, a, "DAG 코드 생성 중")
+    attempt = state.get("attempt", 0) + 1
+    _feed(config, "action", f"⚙️ DAG 코드 생성 (시도 {attempt})",
+          f"job: {state['job_name']}\nanswers: {json.dumps(state.get('answers', {}), ensure_ascii=False)[:500]}")
     jobs = config["configurable"]["jobs"]
     job = jobs[state["job_name"]]
     g = generate_dag(job, state["answers"], state.get("prefix", ""))
     _prog(config, b, "DAG 코드 생성 완료")
+    n_lines = g["code"].count("\n") + 1
+    _feed(config, "action", f"✅ 생성 완료 — {g['dag_id']} ({n_lines}줄)",
+          "변환 결정:\n" + ("\n".join(f"· {d}" for d in g["decisions"][:15]) or "(특이사항 없음)"))
     return {"stage": "generate", "dag_id": g["dag_id"], "code": g["code"],
-            "decisions": g["decisions"], "attempt": state.get("attempt", 0) + 1,
-            **_hist(state, "generate", f"dag_id={g['dag_id']} attempt={state.get('attempt', 0)+1}")}
+            "decisions": g["decisions"], "attempt": attempt,
+            **_hist(state, "generate", f"dag_id={g['dag_id']} attempt={attempt}")}
 
 
 def node_local_validate(state: PortState, config) -> dict:
     a, b = _span(state, "local_validate")
     _prog(config, a, "로컬 Airflow 파싱 검증 중")
+    _feed(config, "action", "🔍 로컬 Airflow 파싱 검증 (MWAA 동일 버전 2.11)")
     v = validate_dag_code(state["code"], f"{state['dag_id']}.py")
     _prog(config, b, "로컬 검증 완료")
     if v["ok"]:
+        info = list(v["dags"].values())[0] if v.get("dags") else {}
+        _feed(config, "action", "✅ 로컬 검증 통과",
+              f"태스크 {info.get('tasks','?')}개 · 스케줄 {info.get('schedule','-')}")
         return {"stage": "local_validate", "error": "",
                 **_hist(state, "local_validate", "ok")}
     err = json.dumps(v["import_errors"], ensure_ascii=False)[:1500]
+    _feed(config, "action", "❌ 로컬 검증 실패", err)
     return {"stage": "local_validate", "error": f"local_validation: {err}",
             **_hist(state, "local_validate_fail", err)}
 
@@ -128,16 +149,20 @@ def node_deploy(state: PortState, config) -> dict:
         return {"stage": "deploy", "error": f"deploy: MWAA {env['status']}",
                 **_hist(state, "deploy_fail", f"MWAA {env['status']}")}
     _prog(config, a + 3, "S3 업로드 중")
-    mc.upload_dag(state["dag_id"], state["code"])
+    s3uri = mc.upload_dag(state["dag_id"], state["code"])
+    _feed(config, "action", "📤 S3 업로드 완료", s3uri)
+    _feed(config, "action", "⏳ MWAA DAG 등록 대기 (스케줄러 파싱, 보통 1~4분)")
     reg_timeout = 420
     reg = mc.wait_dag_registered(
         state["dag_id"], timeout_sec=reg_timeout,
         on_tick=lambda el: _prog(config, a + 5 + (b - a - 5) * el / reg_timeout,
                                  f"MWAA DAG 등록 대기 중 ({int(el)}초 경과)"))
     if not reg.get("registered"):
+        _feed(config, "action", "❌ MWAA 등록 실패", reg.get("import_error", "")[:800])
         return {"stage": "deploy", "error": f"register: {reg.get('import_error', '')[:1200]}",
                 **_hist(state, "register_fail", reg.get("import_error", ""))}
     _prog(config, b, "MWAA 등록 완료")
+    _feed(config, "action", "✅ MWAA 에 DAG 등록됨", state["dag_id"])
     return {"stage": "deploy", "error": "", **_hist(state, "deploy", "registered")}
 
 
@@ -172,12 +197,19 @@ def node_run_verify(state: PortState, config) -> dict:
             _prog(config, a + (b - a) * min(elapsed / 1200, 0.9),
                   f"실행 대기 중 ({run_state})")
 
+    _feed(config, "action", "▶️ DAG 트리거 — 실행 검증 시작", f"run_id: {rid}")
     rr = mc.wait_run(state["dag_id"], rid, timeout_sec=1200, on_tick=tick)
     if rr["state"] == "success":
+        tasks_summary = "\n".join(f"· {t['task_id']}: {t['state']}" for t in rr.get("tasks", [])[:20])
+        _feed(config, "action", "✅ 실행 성공 — 전체 태스크 완료", tasks_summary)
         return {"stage": "run_verify", "error": "", "final_report": {"run": rr},
                 **_hist(state, "run_verify", "success")}
     failed = [t for t in rr.get("tasks", []) if t["state"] not in ("success", "skipped", None)]
+    _feed(config, "action", f"❌ 실행 {rr['state']} — 실패 태스크 {len(failed)}개",
+          "\n".join(f"· {t['task_id']} ({t['state']})" for t in failed[:10]))
     # 실패 태스크 로그 수집 (진단용)
+    _feed(config, "action", "📥 실패 태스크의 CloudWatch 실행 로그 수집",
+          ", ".join(t["task_id"] for t in failed[:3]))
     logs = {}
     for t in failed[:3]:
         logs[t["task_id"]] = mc.task_log(state["dag_id"], rid, t["task_id"], t.get("try") or 1)
@@ -231,6 +263,12 @@ def node_diagnose(state: PortState, config) -> dict:
     _prog(config, -1, "실패 진단 중 (LLM 로그 분석)")
     logs = (state.get("diagnosis") or {}).get("_logs", {})
     logs_txt = "\n\n".join(f"### {k}\n{v[-2500:]}" for k, v in logs.items()) or "(없음)"
+    _feed(config, "think", "🧠 실패 원인 분석 시작",
+          f"검토 자료: 오류 메시지 + 생성 코드 + 실패 태스크 로그 {len(logs)}건\n"
+          f"오류: {state.get('error', '')[:400]}")
+    if logs:
+        for k, v in list(logs.items())[:3]:
+            _feed(config, "think", f"🧠 로그 검토: {k}", v[-1500:])
     prompt = DIAGNOSE_PROMPT.format(
         stage=state.get("stage", "?"), error=state.get("error", "")[:1200],
         answers=json.dumps(state.get("answers", {}), ensure_ascii=False),
@@ -254,6 +292,13 @@ def node_diagnose(state: PortState, config) -> dict:
             diag = {"cause": out[:400], "fix_type": "give_up"}
     except Exception as e:
         diag = {"cause": f"진단 LLM 호출 실패: {e}", "fix_type": "give_up"}
+    ft = diag.get("fix_type", "?")
+    ft_desc = {"answers": "설정값 수정으로 자동 수리 가능", "code_patch": "코드 국소 수정으로 자동 수리 가능",
+               "human": "사람만 아는 값 필요 → 질문", "give_up": "근본 제약 → 실패 레포트"}.get(ft, ft)
+    _feed(config, "think", f"🧠 진단 결론: {ft_desc}",
+          f"원인: {diag.get('cause','')}\n"
+          + (f"수정안: {json.dumps(diag.get('patch'), ensure_ascii=False)[:300]}" if diag.get("patch") else "")
+          + (f"\n확신도: {diag.get('confidence')}" if diag.get("confidence") is not None else ""))
     return {"stage": "diagnose", "diagnosis": diag,
             **_hist(state, "diagnose", diag)}
 
@@ -273,6 +318,8 @@ def node_repair(state: PortState, config) -> dict:
     tried.append(_patch_sig(diag))
     if ft == "answers":
         new_answers = {**state.get("answers", {}), **(diag.get("patch") or {})}
+        _feed(config, "action", "🔧 자동 수리: 설정값 변경 후 재시도",
+              json.dumps(diag.get("patch"), ensure_ascii=False)[:400])
         return {"stage": "repair", "answers": new_answers, "error": "",
                 "tried_patches": tried, "_code_patched": False,
                 **_hist(state, "repair_answers", diag.get("patch"))}
@@ -280,9 +327,12 @@ def node_repair(state: PortState, config) -> dict:
         p = diag.get("patch") or {}
         old, new = p.get("old", ""), p.get("new", "")
         if old and old in state.get("code", ""):
+            _feed(config, "action", "🔧 자동 수리: DAG 코드 패치 후 재검증",
+                  f"- {old[:150]}\n+ {new[:150]}")
             return {"stage": "repair", "code": state["code"].replace(old, new, 1), "error": "",
                     "tried_patches": tried, "_code_patched": True,
                     **_hist(state, "repair_code", f"{old[:80]} → {new[:80]}")}
+        _feed(config, "think", "🧠 패치 대상 코드를 찾지 못함 → 전체 재생성으로 진행")
         return {"stage": "repair", "error": "", "tried_patches": tried, "_code_patched": False,
                 **_hist(state, "repair_code_miss", "패치 대상 코드를 찾지 못해 재생성으로 진행")}
     return {"stage": "repair", "error": "", "tried_patches": tried, "_code_patched": False,
@@ -385,6 +435,7 @@ def node_ask_human(state: PortState, config) -> dict:
         options.append({"label": "중단 (실패 레포트 작성)",
                         "description": "재시도하지 않고 원인을 레포트로 남깁니다",
                         "patch": {"_abort": True}})
+    _feed(config, "action", "🙋 사람에게 질문 — 답변 대기", q[:300])
     # interrupt: 웹 UI 가 객관식+자연어 질문을 보여주고, 사람이 답하면 resume
     human = interrupt({"question": q, "cause": diag.get("cause", ""),
                        "options": options, "current_answers": state.get("answers", {}),
@@ -395,6 +446,7 @@ def node_ask_human(state: PortState, config) -> dict:
             patch, how = human["patch"], "option"
         elif human.get("free_text"):          # 자연어 → LLM 변환
             _prog(config, -1, "자연어 답변 해석 중")
+            _feed(config, "think", "🧠 자연어 답변 해석", human["free_text"][:300])
             patch = _freetext_to_patch(human["free_text"], q, state.get("answers", {}))
             how = f"free_text: {human['free_text'][:120]}"
     # 특수 선택 처리 (라우팅 플래그는 매번 명시적으로 리셋)
@@ -414,6 +466,8 @@ def node_ask_human(state: PortState, config) -> dict:
         return {"stage": "ask_human", "error": "",
                 "_user_abort": False, "_code_patched": False,
                 **_hist(state, "code_patch_miss", "패치 대상 미발견 → 재생성")}
+    _feed(config, "action", "💬 사람 답변 접수 — 반영 후 재시도",
+          json.dumps(patch, ensure_ascii=False)[:300])
     new_answers = {**state.get("answers", {}), **patch}
     return {"stage": "ask_human", "answers": new_answers, "error": "",
             "_user_abort": False, "_code_patched": False,
@@ -422,11 +476,14 @@ def node_ask_human(state: PortState, config) -> dict:
 
 def node_success(state: PortState, config) -> dict:
     _prog(config, 99, "완료 처리 중")
+    _feed(config, "action", "🎉 포팅 성공", f"dag_id: {state.get('dag_id','')} · 시도 {state.get('attempt',1)}회")
     return {"outcome": "success", "stage": "done", **_hist(state, "success")}
 
 
 def node_failure(state: PortState, config) -> dict:
     _prog(config, 99, "실패 레포트 작성 중")
+    _feed(config, "action", "📝 실패 확정 — 사유 레포트 작성",
+          (state.get("diagnosis") or {}).get("cause", state.get("error", ""))[:400])
     return {"outcome": "failure", "stage": "done", **_hist(state, "failure", state.get("error", ""))}
 
 

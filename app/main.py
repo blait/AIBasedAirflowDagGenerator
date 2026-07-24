@@ -208,8 +208,12 @@ def _agent_worker(session_id: str, run_id: str, init: dict | None, resume_value:
     try:
         def on_progress(percent, label):
             sess.update(progress=percent, progress_label=label)
+        def on_feed(kind, title, detail):
+            feed = sess.setdefault("feed", [])
+            feed.append({"seq": len(feed), "kind": kind, "title": title, "detail": detail,
+                         "ts": time.strftime("%H:%M:%S")})
         cfg = {"configurable": {"thread_id": session_id, "jobs": _jobs_of(run_id),
-                                "progress": on_progress}}
+                                "progress": on_progress, "feed": on_feed}}
         stream_input = Command(resume=resume_value) if resume_value is not None else init
         for ev in pa.GRAPH.stream(stream_input, cfg, stream_mode="values"):
             sess.update(stage=ev.get("stage", sess.get("stage")),
@@ -267,7 +271,7 @@ def agent_start(run_id: str, req: AgentReq):
                                   "stage": "start", "attempt": 0, "history": [], "question": None,
                                   "outcome": "", "report": None, "dag_id": None,
                                   "code": None, "decisions": [], "preview": not req.do_deploy,
-                                  "progress": 0, "progress_label": "대기 중"}
+                                  "progress": 0, "progress_label": "대기 중", "feed": []}
     init = {"run_id": run_id, "job_name": req.job_name, "answers": req.answers,
             "prefix": meta.get("prefix", ""), "do_deploy": req.do_deploy,
             "trigger_run": req.trigger_run, "attempt": 0, "history": []}

@@ -63,6 +63,15 @@
   .chatmsg.user { background: #dbeafe; margin-left: 40px; }
   .chatmsg.agent { background: #f1f5f9; margin-right: 40px; }
   .chatmsg.thinking { background: #f1f5f9; margin-right: 40px; color: #94a3b8; font-style: italic; }
+  /* 실시간 활동 피드 */
+  .feed-item { margin: 6px 0; border-radius: 8px; font-size: 12.5px; }
+  .feed-action { background: #fff; border: 1.5px solid #cbd5e1; border-left: 4px solid #2b6cb0; padding: 8px 11px; }
+  .feed-action .ft { font-weight: 600; }
+  .feed-action .fd { color: #475569; font-size: 11.5px; white-space: pre-wrap; margin-top: 4px; word-break: break-all; }
+  .feed-think details { background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 8px; padding: 6px 11px; }
+  .feed-think summary { cursor: pointer; color: #7c3aed; font-size: 12px; }
+  .feed-think .fd { color: #64748b; font-size: 11.5px; white-space: pre-wrap; margin: 6px 0 2px; word-break: break-all; }
+  .feed-ts { color: #94a3b8; font-size: 10.5px; margin-right: 6px; }
 </style>
 </head>
 <body>
@@ -263,7 +272,14 @@ async function pageJob(runId, jobNameEnc) {
                 </div>
               </div>
             </div>
-            <details open><summary style="cursor:pointer;font-size:13px">에이전트 이력</summary>
+            <div style="margin-top:10px">
+              <div style="display:flex;justify-content:space-between;align-items:center">
+                <b style="font-size:13px">실시간 활동</b>
+                <label class="hint" style="cursor:pointer"><input type="checkbox" id="showThink" checked onchange="renderFeed()"> 🧠 생각 과정 표시</label>
+              </div>
+              <div id="agentFeed" style="margin-top:6px;max-height:520px;overflow:auto"></div>
+            </div>
+            <details style="margin-top:8px"><summary style="cursor:pointer;font-size:12px;color:#64748b">간략 이력 (이벤트 로그)</summary>
               <table style="margin-top:6px"><tbody id="agentHist"></tbody></table></details>
           </div>
         </div>
@@ -310,6 +326,8 @@ async function agentRun(mode) {
     body: JSON.stringify({ job_name: jobName, answers: answers(),
       do_deploy: mode !== 'preview', trigger_run: mode === 'verify' }) });
   agentSession = r.session_id;
+  lastFeed = [];
+  document.getElementById('agentFeed').innerHTML = '';
   document.getElementById('agentBox').style.display = '';
   if (agentTimer) clearInterval(agentTimer);
   agentTimer = setInterval(agentPoll, 1500);
@@ -326,11 +344,28 @@ function setBar(fillEl, pctEl, labelEl, progress, label, status, outcome) {
   labelEl.textContent = label || '';
 }
 
+let lastFeed = [];
+function renderFeed() {
+  const showThink = document.getElementById('showThink')?.checked ?? true;
+  const el = document.getElementById('agentFeed');
+  if (!el) return;
+  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+  el.innerHTML = lastFeed.filter(f => showThink || f.kind !== 'think').map(f =>
+    f.kind === 'action'
+      ? `<div class="feed-item feed-action"><span class="feed-ts">${f.ts}</span><span class="ft">${esc(f.title)}</span>
+         ${f.detail ? `<div class="fd">${esc(f.detail)}</div>` : ''}</div>`
+      : `<div class="feed-item feed-think"><details><summary><span class="feed-ts">${f.ts}</span>${esc(f.title)}</summary>
+         ${f.detail ? `<div class="fd">${esc(f.detail)}</div>` : ''}</details></div>`
+  ).join('');
+  if (atBottom) el.scrollTop = el.scrollHeight;
+}
+
 async function agentPoll() {
   if (!agentSession) return;
   const s = await j('/api/agent/' + agentSession);
   setBar(document.getElementById('agentFill'), document.getElementById('agentPct'),
          document.getElementById('agentPLabel'), s.progress, s.progress_label, s.status, s.outcome);
+  if ((s.feed || []).length !== lastFeed.length) { lastFeed = s.feed || []; renderFeed(); }
   const stEl = document.getElementById('agentStage');
   const badge = s.status === 'running' ? '⏳' : s.status === 'waiting_human' ? '🙋' : s.outcome === 'success' ? '✅' : '❌';
   stEl.innerHTML = `${badge} <b>${s.status}</b> · 시도 ${s.attempt||0} · 단계: ${s.stage||''}`
