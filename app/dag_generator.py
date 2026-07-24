@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import re
 
@@ -169,7 +170,10 @@ def generate_dag(job: Job, answers: dict, prefix: str = "") -> dict:
     A(f"    dag_id={dag_id!r},")
     A(f"    description={_pyq(job.name)[:200]!r},")
     A(f"    schedule={cron!r}," if cron else "    schedule=None,")
-    A("    start_date=datetime(2026, 1, 1),")
+    # start_date 를 생성 시점(정적 리터럴)으로 — 과거 스케줄 구간이 없어야
+    # unpause 시 Airflow 가 소급(catchup) run 을 만들지 않는다
+    now = _dt.datetime.now()
+    A(f"    start_date=datetime({now.year}, {now.month}, {now.day}, {now.hour}, {now.minute}),")
     A("    catchup=False,")
     A(f"    tags=['jobpass', {mode!r}],")
     A("    default_args=DEFAULT_ARGS,")

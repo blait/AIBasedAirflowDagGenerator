@@ -266,6 +266,12 @@ def agent_start(run_id: str, req: AgentReq):
     meta = _run_meta(run_id)
     if req.job_name not in _jobs_of(run_id):
         raise HTTPException(404, "job not found")
+    # 같은 job 에 진행 중(사람 대기 포함) 세션이 있으면 중복 실행 차단
+    for sid, s in AGENT_SESSIONS.items():
+        if (s.get("run_id") == run_id and s.get("job_name") == req.job_name
+                and s.get("status") in ("running", "waiting_human")):
+            raise HTTPException(409, f"이 job 은 이미 진행 중입니다 (세션 {sid}, 상태 {s['status']}). "
+                                     "완료를 기다리거나 질문에 답한 뒤 다시 시도하세요.")
     session_id = uuid.uuid4().hex[:10]
     AGENT_SESSIONS[session_id] = {"status": "running", "run_id": run_id, "job_name": req.job_name,
                                   "stage": "start", "attempt": 0, "history": [], "question": None,

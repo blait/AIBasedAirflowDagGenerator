@@ -172,6 +172,7 @@ def node_run_verify(state: PortState, config) -> dict:
     a, b = _span(state, "run_verify")
     _prog(config, a, "DAG 트리거 중")
     # DAG 재등록 직후엔 MWAA API 가 수 분간 트리거를 거부할 수 있음 → 최대 ~5분 재시도
+    # (스케줄 소급 run 은 start_date 를 생성시점으로 두어 원천 차단 — dag_generator 참조)
     rid = None
     last_err = None
     for i in range(10):

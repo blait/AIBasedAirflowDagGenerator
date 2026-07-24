@@ -334,9 +334,16 @@ let agentSession = null, agentTimer = null;
 
 async function agentRun(mode) {
   const { runId, jobName } = window._cur;
-  const r = await j(`/api/runs/${runId}/agent`, { method: 'POST', headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ job_name: jobName, answers: answers(),
-      do_deploy: mode !== 'preview', trigger_run: mode === 'verify' }) });
+  let r;
+  try {
+    r = await j(`/api/runs/${runId}/agent`, { method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ job_name: jobName, answers: answers(),
+        do_deploy: mode !== 'preview', trigger_run: mode === 'verify' }) });
+  } catch (e) {
+    let msg = e.message;
+    try { msg = JSON.parse(e.message).detail || msg; } catch {}
+    return alert(msg);
+  }
   agentSession = r.session_id;
   lastFeed = [];
   document.getElementById('agentFeed').innerHTML = '';
