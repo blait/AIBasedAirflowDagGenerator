@@ -83,6 +83,10 @@ def generate_dag(job: Job, answers: dict, prefix: str = "") -> dict:
     decisions: list[str] = []
     skipped: list[str] = []
 
+    # answers 의 sql_override_<태스크명> = SQL — 해당 태스크의 SQL 을 교체 (진단 수리용)
+    sql_overrides = {k[len("sql_override_"):]: v for k, v in answers.items()
+                     if k.startswith("sql_override_") and v}
+
     # --- 태스크 id 매핑 (analyzer 와 동일 순서로 재계산) ---
     used: set = set()
     tid_of: dict[str, str] = {}
@@ -235,6 +239,10 @@ def generate_dag(job: Job, answers: dict, prefix: str = "") -> dict:
                 pkg = t.raw.get("col5", "") if t.raw.get("col4") == "P" else ""
                 target = ".".join(x for x in [owner, pkg, sp] if x)
                 sql = f"CALL {target}()"
+            ov = sql_overrides.get(t.task_name) or sql_overrides.get(tid)
+            if ov:
+                sql = ov
+                decisions.append(f"'{t.task_name}' SQL 을 answers 의 sql_override 로 교체: {ov[:100]}")
             if simulate:
                 A(f"    {tid} = BashOperator(task_id={tid!r}, bash_command=\"\"\"echo '[SIM {ttype} db={db}] SQL below runs on real DB:'; cat << 'JOBPASS_EOF'\n{_pyq(sql)[:1500]}\nJOBPASS_EOF\nexit 0\"\"\"{retry_kw}{tr})")
             else:
