@@ -4,7 +4,6 @@ JOBPASS 워크플로우 솔루션의 job(엑셀 백업)을 Amazon MWAA(Managed A
 웹 기반 AI 에이전트입니다. 엑셀을 올리면 에이전트가 DAG를 만들고, 부족한 값은 사람에게 묻고,
 MWAA에서 실제로 돌려본 뒤, 실패하면 로그를 읽고 스스로 고치거나 질문하며, 결과를 레포트로 남깁니다.
 
-- **접속**: https://d3ei25xefhnf6m.cloudfront.net (CloudFront → EC2)
 - **소스**: https://github.com/blait/AIBasedAirflowDagGenerator
 
 ---
