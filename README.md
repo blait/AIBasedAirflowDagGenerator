@@ -32,30 +32,36 @@ MWAA에서 실제로 돌려본 뒤, 실패하면 로그를 읽고 스스로 고�
 모든 버튼은 아래 LangGraph 그래프(`app/porting_agent.py`)를 실행합니다. 진행률 % 는 순탄한
 경로 기준이고, 실제로는 **어느 단계든 실패하면 CloudWatch 로그를 수집해 진단 루프로** 들어갑니다.
 
-```
-             [generate]  DAG 코드 생성 (~8%)
-                  │
-             [local_validate]  로컬 Airflow 파싱 검증 (~20%)
-                  │ 통과                        │ 실패 ─────────────┐
-                  ▼ (미리보기는 여기서 종료✅)                        │
-             [deploy]  S3 업로드 + MWAA 등록 (~55%)                 │
-                  │ 등록됨                      │ 실패 ─────────────┤
-                  ▼ (S3 배포는 여기서 종료✅)                        │
-             [run_verify]  트리거 → 실행 완주 대기 (~95%)            │
-                  │ success     │ failed: 실패 태스크의             │
-                  │             │ CloudWatch Task 로그 수집 ────────┤
-                  │             │ (10시간 초과: 미완료로 레포트 ❌)   │
-                  ▼             ▼                                  ▼
-             ✅ success    [diagnose]  LLM이 오류+코드+CW로그 분석
-                                │
-                ┌───────────────┼──────────────────┬───────────────┐
-                │ 자동수리 가능    │ 같은 수정안 반복    │ 사람만 아는 값   │ 근본 제약
-                ▼               ▼ (진전 없음)       ▼               ▼
-             [repair]        [ask_human] 질문(선택지+자연어+되묻기)  ❌ failure
-             설정값/코드 수정      │ 답변 │ 중단──────────────────→ (사유 레포트)
-                │                │      
-                └──→ [generate] 재생성 ──→ 다시 검증부터 (횟수 제한 없음)
-                     (코드 패치만 승인된 경우엔 local_validate 로 바로)
+```mermaid
+flowchart TD
+    G["generate<br/>DAG 코드 생성 (~8%)"] --> LV["local_validate<br/>로컬 Airflow 파싱 검증 (~20%)"]
+
+    LV -->|통과 · 미리보기는 여기서 종료 ✅| D["deploy<br/>S3 업로드 + MWAA 등록 (~55%)"]
+    LV -->|실패| DIAG
+
+    D -->|등록됨 · S3 배포는 여기서 종료 ✅| RV["run_verify<br/>트리거 → 실행 완주 대기 (~95%)"]
+    D -->|등록 실패| DIAG
+
+    RV -->|success| OK(["✅ success<br/>성공 레포트"])
+    RV -->|"failed<br/>실패 태스크의 CloudWatch Task 로그 수집 📥"| DIAG["diagnose<br/>🧠 LLM이 오류 + 생성코드 + CW로그 분석"]
+    RV -->|10시간 대기 초과| FAIL(["❌ failure<br/>미완료/사유 레포트"])
+
+    DIAG -->|"자동수리 가능<br/>(설정값/코드 수정안)"| R["repair<br/>🔧 수정안 자동 적용"]
+    DIAG -->|"같은 수정안 반복 제안<br/>(진전 없음 → 에스컬레이션)"| H
+    DIAG -->|"사람만 아는 값 필요"| H["ask_human<br/>🙋 질문: 선택지 + 자연어 + 되묻기 채팅"]
+    DIAG -->|"근본 제약 (give_up)"| FAIL
+
+    R -->|"설정값 수정 → 재생성"| G
+    R -->|"코드 패치 → 바로 재검증"| LV
+
+    H -->|"답변/수정안 승인 → 재시도<br/>(횟수 제한 없음)"| G
+    H -->|"코드 패치 승인"| LV
+    H -->|"중단 선택"| FAIL
+
+    style OK fill:#d1fae5,stroke:#15803d
+    style FAIL fill:#fee2e2,stroke:#b91c1c
+    style DIAG fill:#ede9fe,stroke:#7c3aed
+    style H fill:#fef3c7,stroke:#f0a020
 ```
 
 코드 기준 정확한 분기 규칙:
