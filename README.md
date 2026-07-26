@@ -27,6 +27,50 @@ MWAA에서 실제로 돌려본 뒤, 실패하면 로그를 읽고 스스로 고�
 
 ## 2. 핵심 개념
 
+### 포팅 에이전트 그래프 — 실제 실행 흐름
+
+모든 버튼은 아래 LangGraph 그래프(`app/porting_agent.py`)를 실행합니다. 진행률 % 는 순탄한
+경로 기준이고, 실제로는 **어느 단계든 실패하면 CloudWatch 로그를 수집해 진단 루프로** 들어갑니다.
+
+```
+             [generate]  DAG 코드 생성 (~8%)
+                  │
+             [local_validate]  로컬 Airflow 파싱 검증 (~20%)
+                  │ 통과                        │ 실패 ─────────────┐
+                  ▼ (미리보기는 여기서 종료✅)                        │
+             [deploy]  S3 업로드 + MWAA 등록 (~55%)                 │
+                  │ 등록됨                      │ 실패 ─────────────┤
+                  ▼ (S3 배포는 여기서 종료✅)                        │
+             [run_verify]  트리거 → 실행 완주 대기 (~95%)            │
+                  │ success     │ failed: 실패 태스크의             │
+                  │             │ CloudWatch Task 로그 수집 ────────┤
+                  │             │ (10시간 초과: 미완료로 레포트 ❌)   │
+                  ▼             ▼                                  ▼
+             ✅ success    [diagnose]  LLM이 오류+코드+CW로그 분석
+                                │
+                ┌───────────────┼──────────────────┬───────────────┐
+                │ 자동수리 가능    │ 같은 수정안 반복    │ 사람만 아는 값   │ 근본 제약
+                ▼               ▼ (진전 없음)       ▼               ▼
+             [repair]        [ask_human] 질문(선택지+자연어+되묻기)  ❌ failure
+             설정값/코드 수정      │ 답변 │ 중단──────────────────→ (사유 레포트)
+                │                │      
+                └──→ [generate] 재생성 ──→ 다시 검증부터 (횟수 제한 없음)
+                     (코드 패치만 승인된 경우엔 local_validate 로 바로)
+```
+
+코드 기준 정확한 분기 규칙:
+
+| 단계에서 | 조건 | 다음 |
+|---|---|---|
+| local_validate / deploy / run_verify | 실패 (run_verify 는 실패 태스크 CW 로그 첨부) | diagnose |
+| run_verify | 10시간 대기 초과 | failure (진단 없이 "미완료" 레포트) |
+| diagnose | 수정안 있음 (설정값/코드) | repair → 재시도 |
+| diagnose | **이미 시도한 수정안과 동일** (무한루프 방지) | ask_human 으로 에스컬레이션 |
+| diagnose | 사람만 아는 값 (fix_type=human) | ask_human |
+| diagnose | 근본 제약 (fix_type=give_up) | failure |
+| ask_human | 답변/수정안 승인 | generate 재시도 (코드패치는 local_validate 직행) |
+| ask_human | 중단 선택 | failure |
+
 ### Run = 엑셀 업로드 1회
 
 엑셀을 올릴 때마다 독립된 run 이 생깁니다. run 별로 job 목록·레포트·생성 DAG가 분리되고,
